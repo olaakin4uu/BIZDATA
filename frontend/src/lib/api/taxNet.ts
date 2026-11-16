@@ -67,4 +67,35 @@ export const taxNetApi = {
       method: 'POST',
       body: opts,
     }),
+
+  // ── Hand-over of the unregistered list to the State Tax System ──
+  handoverSummary: () => apiFetch<{ pit: number; paye: number; configured: boolean }>('/tax-net/handover/summary'),
+
+  handoverExport: async (kind: 'all' | 'pit' | 'paye' = 'all'): Promise<{ blob: Blob; filename: string }> => {
+    const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4200/api';
+    const token = typeof window !== 'undefined' ? localStorage.getItem('bizdata_staff_token') : null;
+    const res = await fetch(`${base}/tax-net/handover/export?kind=${kind}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) {
+      let m = `Download failed (${res.status})`;
+      try { const d = await res.json(); m = Array.isArray(d.message) ? d.message.join('; ') : d.message || m; } catch { /* keep default */ }
+      throw new Error(m);
+    }
+    const disp = res.headers.get('content-disposition') || '';
+    const mm = disp.match(/filename="([^"]+)"/);
+    return { blob: await res.blob(), filename: mm?.[1] || 'FINDATA-for-State-Tax-System.xlsx' };
+  },
+
+  handoverImport: (file: File, dryRun: boolean) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return apiFetch<{ rows: number; tinsLinked: number; payeSet: number; skipped: number; failed: number; errors: string[]; dryRun: boolean }>(
+      `/tax-net/handover/import?dryRun=${dryRun ? 'true' : 'false'}`, { method: 'POST', body: fd });
+  },
+
+  handoverPush: (kind: 'all' | 'pit' | 'paye', limit: number) =>
+    apiFetch<{
+      pit: { candidates: number; linked: number; registered: number; pending: number; failed: number };
+      paye: { candidates: number; linked: number; registered: number; pending: number; failed: number };
+      firstError: string | null;
+    }>('/tax-net/handover/push', { method: 'POST', body: { kind, limit } }),
 };

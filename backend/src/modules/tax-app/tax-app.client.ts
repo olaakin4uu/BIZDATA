@@ -54,6 +54,40 @@ export interface TaxAppRegisterPayeInput {
 }
 export interface TaxAppRegisterPayeResult { payeRegNumber: string; employerId?: string }
 
+/** Shape FINDATA keeps for a taxpayer, as far as registration needs it. */
+export interface RegistrableTaxpayer {
+  id: string; type: string;
+  firstName: string | null; middleName: string | null; lastName: string | null;
+  dateOfBirth: Date | null; businessName: string | null; cacRcNumber: string | null;
+  phone: string | null; email: string | null; address: string | null;
+  stateOfResidence: string | null; sector: string | null; businessType: string | null;
+}
+
+/** One place that decides what FINDATA tells the tax system about a taxpayer (BVN is never sent). */
+export function toRegistrationInput(tp: RegistrableTaxpayer, nin: string | null): TaxAppRegisterTaxpayerInput {
+  return {
+    registrationType: tp.type === 'INDIVIDUAL' ? 'INDIVIDUAL' : 'BUSINESS_NAME',
+    firstName: tp.firstName, middleName: tp.middleName, lastName: tp.lastName,
+    dateOfBirth: tp.dateOfBirth ? tp.dateOfBirth.toISOString().slice(0, 10) : null,
+    businessName: tp.businessName,
+    nin, rcNumber: tp.cacRcNumber,
+    phone: tp.phone, email: tp.email, address: tp.address,
+    stateOfResidence: tp.stateOfResidence,
+    sector: tp.sector, businessType: tp.businessType,
+    sourceCaseId: tp.id,
+  };
+}
+
+export interface TaxAppBulkLookupItem { ref: string; nin?: string | null; rcNumber?: string | null }
+export interface TaxAppBulkLookupResult { ref: string; found: boolean; tin?: string; taxpayerId?: string }
+export interface TaxAppBulkRegisterResult {
+  ref: string;
+  /** REGISTERED / ALREADY_REGISTERED carry a real TIN; PENDING_APPROVAL waits for an officer; ERROR failed. */
+  status: 'REGISTERED' | 'ALREADY_REGISTERED' | 'PENDING_APPROVAL' | 'ERROR';
+  tin?: string; taxpayerId?: string; error?: string;
+}
+export interface TaxAppBulkPayeResult { ref: string; ok: boolean; payeRegNumber?: string; employerId?: string; error?: string }
+
 @Injectable()
 export class TaxAppClient {
   private readonly logger = new Logger(TaxAppClient.name);
@@ -148,5 +182,58 @@ export class TaxAppClient {
     const payeRegNumber = data?.payeRegNumber ?? data?.payeNumber;
     if (!payeRegNumber) throw new ServiceUnavailableException('The State Tax System did not return a PAYE number.');
     return { payeRegNumber: String(payeRegNumber), employerId: data?.employerId };
+  }
+
+  // ── Bulk calls (up to BULK_MAX items per request) ──────────────────────────
+  static readonly BULK_MAX = 500;
+
+  private async bulk(path: string, items: unknown[]): Promise<any[]> {
+    const { status, data } = await this.call('POST', path, { items });
+    if (status < 200 || status >= 300) {
+      throw new ServiceUnavailableException(`The State Tax System refused the batch (HTTP ${status}${data?.error?.message ? `: ${data.error.message}` : ''}). Nothing in it was applied.`);
+    }
+    if (!Array.isArray(data?.results)) throw new ServiceUnavailableException('The State Tax System returned an unreadable batch answer.');
+    return data.results;
+  }
+
+  /** Which of these are already in the tax system? Anything not answered is simply absent from the map (never "not found"). */
+  async lookupBulk(items: TaxAppBulkLookupItem[]): Promise<Map<string, TaxAppBulkLookupResult>> {
+    const out = new Map<string, TaxAppBulkLookupResult>();
+    const results = await this.bulk('/identity/resolve/bulk', items);
+    for (const r of results) {
+      if (!r?.ref) continue;
+      if (r.matched === true && r.tin) out.set(String(r.ref), { ref: String(r.ref), found: true, tin: String(r.tin), taxpayerId: r.taxpayerId });
+      else if (r.matched === false) out.set(String(r.ref), { ref: String(r.ref), found: false });
+    }
+    return out;
+  }
+
+  /** Register a batch for personal income tax. Answers are matched back by `sourceCaseId`. */
+  async registerTaxpayersBulk(items: TaxAppRegisterTaxpayerInput[]): Promise<Map<string, TaxAppBulkRegisterResult>> {
+    const out = new Map<string, TaxAppBulkRegisterResult>();
+    const results = await this.bulk('/taxpayers/registrations/bulk', items.map((i) => ({ ...i, taxType: 'PIT', sourceSystem: 'FINDATA' })));
+    for (const r of results) {
+      const ref = String(r?.sourceCaseId ?? r?.ref ?? '');
+      if (!ref) continue;
+      const st = String(r.status ?? '').toUpperCase();
+      if ((st === 'REGISTERED' || st === 'ALREADY_REGISTERED') && r.tin) out.set(ref, { ref, status: st as any, tin: String(r.tin), taxpayerId: r.taxpayerId });
+      else if (st === 'PENDING_APPROVAL') out.set(ref, { ref, status: 'PENDING_APPROVAL', taxpayerId: r.taxpayerId });
+      else out.set(ref, { ref, status: 'ERROR', error: r?.error?.message ?? r?.error ?? 'not registered' });
+    }
+    return out;
+  }
+
+  /** Register a batch of companies as PAYE employers. */
+  async registerPayeBulk(items: TaxAppRegisterPayeInput[]): Promise<Map<string, TaxAppBulkPayeResult>> {
+    const out = new Map<string, TaxAppBulkPayeResult>();
+    const results = await this.bulk('/paye/registrations/bulk', items.map((i) => ({ ...i, sourceSystem: 'FINDATA' })));
+    for (const r of results) {
+      const ref = String(r?.sourceCaseId ?? r?.ref ?? '');
+      if (!ref) continue;
+      const num = r.payeRegNumber ?? r.payeNumber;
+      if (num) out.set(ref, { ref, ok: true, payeRegNumber: String(num), employerId: r.employerId });
+      else out.set(ref, { ref, ok: false, error: r?.error?.message ?? r?.error ?? 'not registered' });
+    }
+    return out;
   }
 }

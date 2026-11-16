@@ -3,7 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/services/audit.service';
 import { CryptoService } from '../../common/services/crypto.service';
 import { ReportableService } from '../../common/services/reportable.service';
-import { TaxAppClient } from '../tax-app/tax-app.client';
+import { TaxAppClient, toRegistrationInput } from '../tax-app/tax-app.client';
 
 /**
  * Tax-net comparative & registration.
@@ -216,17 +216,7 @@ export class TaxNetService {
             'This is a limited liability company and is not in the tax system. The State does not register limited companies for income tax — use "Register PAYE" instead.',
           );
         }
-        const reg = await this.taxApp.registerTaxpayer({
-          registrationType: tp.type === 'INDIVIDUAL' ? 'INDIVIDUAL' : 'BUSINESS_NAME',
-          firstName: tp.firstName, middleName: tp.middleName, lastName: tp.lastName,
-          dateOfBirth: tp.dateOfBirth ? tp.dateOfBirth.toISOString().slice(0, 10) : null,
-          businessName: tp.businessName,
-          nin, rcNumber: rc,
-          phone: tp.phone, email: tp.email, address: tp.address,
-          stateOfResidence: tp.stateOfResidence,
-          sector: tp.sector, businessType: tp.businessType,
-          sourceCaseId: tp.id,
-        });
+        const reg = await this.taxApp.registerTaxpayer(toRegistrationInput(tp, nin));
         if (reg.status === 'PENDING_APPROVAL' || !reg.tin) {
           await this.audit.log({
             actorType: 'STAFF', actorId: staffId, staffId,

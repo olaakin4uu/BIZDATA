@@ -67,3 +67,43 @@ TAX_APP_API_KEY=<key issued to FINDATA, registration scope>
 
 Without both, registration (single, bulk and PAYE) is refused with a clear
 message. Every action is written to the audit log; TINs are not written to it.
+
+## Handing over the list in bulk (Tax Net → "Hand over to the State Tax System")
+
+The list is: reportable (§29) taxpayers with no TIN — individuals with a NIN, business names
+with an RC / business-name number (income tax), and limited liability companies observed
+earning and not PAYE-registered (staff PAYE). Bank-observed income amounts are never included.
+
+Three ways, usable together:
+
+1. **Excel download** (watermarked, audit-logged, needs a role allowed to see NINs). The tax
+   system's staff register the people through their normal process and return the file with the
+   `TIN (tax system fills in)` / `PAYE number (tax system fills in)` columns filled. The
+   `FINDATA ref` column must stay unchanged. **Load returned numbers** previews first (dry run),
+   then stores the numbers. Rows that are blank, unknown, malformed, a repeated TIN, or a TIN held
+   by another FINDATA record are refused and listed; nothing is merged automatically.
+2. **Send to the tax system** (needs the settings below). FINDATA looks the batch up first and
+   registers only those the tax system answers "not found" for. Highest earners first, up to
+   2,000 per click, 500 per request. A person the tax system gives no answer for is never
+   registered. The send stops at the first failed batch and reports why.
+
+### Bulk calls the tax system must provide for option 2
+
+```
+POST {TAX_APP_BASE_URL}/identity/resolve/bulk         (≤ 500 items)
+  { "items": [ { "ref": "<FINDATA id>", "nin": "…" }  |  { "ref": "…", "rcNumber": "…" } ] }
+  → { "results": [ { "ref": "…", "matched": true, "tin": "…", "taxpayerId": "TP-…" } | { "ref": "…", "matched": false } ] }
+
+POST {TAX_APP_BASE_URL}/taxpayers/registrations/bulk  (≤ 500 items; same fields as the single call)
+  → { "results": [ { "sourceCaseId": "<FINDATA id>", "status": "REGISTERED" | "ALREADY_REGISTERED" | "PENDING_APPROVAL" | "ERROR",
+                     "tin": "…", "taxpayerId": "TP-…", "error": { "message": "…" } } ] }
+
+POST {TAX_APP_BASE_URL}/paye/registrations/bulk       (≤ 500 items; same fields as the single call)
+  → { "results": [ { "sourceCaseId": "<FINDATA id>", "payeRegNumber": "…", "employerId": "EMP-…" } | { "sourceCaseId": "…", "error": { "message": "…" } } ] }
+```
+
+A result missing for an item counts as failed, never as "not registered". A non-2xx reply fails the
+whole batch and nothing in it is applied. FINDATA only ever stores a TIN / PAYE number that the
+tax system returned (or that came back in the returned Excel).
+
+Settings: `TAX_APP_BASE_URL`, `TAX_APP_API_KEY` (registration scope).

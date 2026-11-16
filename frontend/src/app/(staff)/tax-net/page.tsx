@@ -8,6 +8,7 @@ import { Modal } from '@/components/Modal';
 import { Button } from '@/components/Button';
 import { Input } from '@/components/Field';
 import PageContainer from '@/components/PageContainer';
+import HandoverPanel from './HandoverPanel';
 
 const NET_META: Record<NetStatus, { label: string; chip: string; dot: string; desc: string }> = {
   CAPTURED:   { label: 'Captured',   chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500', desc: 'Has the truth-of-record ID (RC / TIN)' },
@@ -112,6 +113,9 @@ export default function TaxNetPage() {
           </button>
         </div>
       )}
+
+      {/* Hand the not-yet-registered list to the State Tax System */}
+      <HandoverPanel onChanged={load} />
 
       {/* Segment KPIs */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
