@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/services/audit.service';
 import { CryptoService } from '../../common/services/crypto.service';
 import { ReportableService } from '../../common/services/reportable.service';
+import { TaxAppClient } from '../tax-app/tax-app.client';
 
 /**
  * Tax-net comparative & registration.
@@ -13,8 +14,9 @@ import { ReportableService } from '../../common/services/reportable.service';
  *   UNVERIFIED — in the registry but the anchoring ID is missing/unconfirmed.
  *   INVISIBLE  — observed inflow but no registration at all.
  *
- * Registration assigns a TIN and moves a taxpayer to CAPTURED — either one at a
- * time (manual) or in bulk (auto). Every action is audited.
+ * Registration links the taxpayer to the TIN held by the State Tax System (or has
+ * that system register them) and moves them to CAPTURED — one at a time or in
+ * bulk. FINDATA never issues a TIN of its own. Every action is audited.
  */
 export type NetStatus = 'CAPTURED' | 'UNVERIFIED' | 'INVISIBLE';
 
@@ -25,6 +27,7 @@ export class TaxNetService {
     private audit: AuditService,
     private crypto: CryptoService,
     private reportable: ReportableService,
+    private taxApp: TaxAppClient,
   ) {}
 
   /** Truth-of-record classification for one taxpayer row. */
@@ -175,29 +178,72 @@ export class TaxNetService {
   }
 
   /**
-   * Generate a deterministic-looking TIN for a taxpayer. Nigerian TINs are
-   * commonly a numeric root with a branch suffix. We derive a stable root from a
-   * sequence and format as NNNNNNNNNN-0001. NOT an official FIRS-issued number —
-   * flagged as provisional until confirmed against the FIRS registry.
+   * Bring ONE taxpayer into the net — through the State Tax System, never by
+   * making a number up.
+   *
+   *   1. Staff typed a TIN they took from the tax system → link it.
+   *   2. Otherwise ask the tax system (by NIN / RC number):
+   *        found      → link the real TIN already issued          (LINKED)
+   *        not found  → ask the tax system to register them       (REGISTERED)
+   *                     through its own registration process;
+   *                     if it holds the request for an officer    (PENDING_APPROVAL)
+   *        lookup/registration fails or the link is not set up → error, nothing
+   *        is written (a failed lookup is never treated as "not registered").
    */
-  private async generateTin(): Promise<string> {
-    // Use a monotonic counter based on how many provisional TINs already exist.
-    const existing = await this.prisma.taxpayer.count({ where: { tinIndex: { not: null } } });
-    const root = String(200000000 + existing + 1).padStart(9, '0'); // 9-digit root
-    return `${root}-0001`;
-  }
-
-  /** Register ONE taxpayer into the net: assign a TIN, mark CAPTURED. */
   async register(taxpayerId: string, staffId: string, opts: { tin?: string } = {}) {
     const tp = await this.prisma.taxpayer.findUnique({ where: { id: taxpayerId } });
     if (!tp) throw new NotFoundException('Taxpayer not found');
     if (tp.tinIndex) throw new BadRequestException('Taxpayer already has a TIN — already in the net.');
 
-    const tin = (opts.tin && opts.tin.trim()) || (await this.generateTin());
+    let tin = opts.tin && opts.tin.trim() ? opts.tin.trim() : '';
+    let outcome: 'LINKED' | 'REGISTERED' | 'PENDING_APPROVAL' | 'MANUAL_LINK' = 'MANUAL_LINK';
+
+    if (!tin) {
+      this.taxApp.assertConfigured();
+      const nin = tp.ninEnc ? this.crypto.decrypt(tp.ninEnc) : null;
+      const rc = tp.cacRcNumber ?? null;
+      if (!nin && !rc) {
+        throw new BadRequestException('This taxpayer has no NIN or RC number, so the tax system cannot be checked. Resolve the identity first.');
+      }
+
+      const found = await this.taxApp.lookup({ nin, rcNumber: nin ? null : rc });
+      if (found.found && found.tin) {
+        tin = found.tin; outcome = 'LINKED';
+      } else {
+        // Not in the tax system → register through its own process.
+        if (tp.type === 'CORPORATE' && tp.isLimitedLiability) {
+          throw new BadRequestException(
+            'This is a limited liability company and is not in the tax system. The State does not register limited companies for income tax — use "Register PAYE" instead.',
+          );
+        }
+        const reg = await this.taxApp.registerTaxpayer({
+          registrationType: tp.type === 'INDIVIDUAL' ? 'INDIVIDUAL' : 'BUSINESS_NAME',
+          firstName: tp.firstName, middleName: tp.middleName, lastName: tp.lastName,
+          dateOfBirth: tp.dateOfBirth ? tp.dateOfBirth.toISOString().slice(0, 10) : null,
+          businessName: tp.businessName,
+          nin, rcNumber: rc,
+          phone: tp.phone, email: tp.email, address: tp.address,
+          stateOfResidence: tp.stateOfResidence,
+          sector: tp.sector, businessType: tp.businessType,
+          sourceCaseId: tp.id,
+        });
+        if (reg.status === 'PENDING_APPROVAL' || !reg.tin) {
+          await this.audit.log({
+            actorType: 'STAFF', actorId: staffId, staffId,
+            action: 'REGISTER_TAXPAYER_TAXNET', entity: 'Taxpayer', entityId: taxpayerId,
+            afterJson: { outcome: 'PENDING_APPROVAL', taxSystemId: reg.taxpayerId ?? null },
+          });
+          return { id: tp.id, tin: null as string | null, netStatus: 'UNVERIFIED' as NetStatus, outcome: 'PENDING_APPROVAL' as const };
+        }
+        tin = reg.tin;
+        outcome = reg.alreadyRegistered ? 'LINKED' : 'REGISTERED';
+      }
+    }
+
     // Uniqueness guard on the blind index.
     const tinIndex = this.crypto.blindIndex(tin);
-    const clash = await this.prisma.taxpayer.findFirst({ where: { tinIndex } });
-    if (clash) throw new BadRequestException('That TIN is already assigned to another taxpayer.');
+    const clash = await this.prisma.taxpayer.findFirst({ where: { tinIndex, NOT: { id: taxpayerId } } });
+    if (clash) throw new BadRequestException('That TIN is already assigned to another taxpayer in FINDATA — review for a duplicate record.');
 
     const updated = await this.prisma.taxpayer.update({
       where: { id: taxpayerId },
@@ -208,10 +254,10 @@ export class TaxNetService {
       actorType: 'STAFF', actorId: staffId, staffId,
       action: 'REGISTER_TAXPAYER_TAXNET',
       entity: 'Taxpayer', entityId: taxpayerId,
-      afterJson: { tin, mode: opts.tin ? 'manual-tin' : 'auto-tin', provisional: !opts.tin },
+      afterJson: { outcome, source: outcome === 'MANUAL_LINK' ? 'STAFF_ENTERED' : 'TAX_SYSTEM' },
     });
 
-    return { id: updated.id, tin, netStatus: 'CAPTURED' as NetStatus };
+    return { id: updated.id, tin, netStatus: 'CAPTURED' as NetStatus, outcome };
   }
 
   /**
@@ -234,11 +280,16 @@ export class TaxNetService {
       Math.max(1, opts.limit && opts.limit > 0 ? opts.limit : TaxNetService.AUTO_REGISTER_DEFAULT),
     );
 
-    // Candidates: individuals without a TIN (corporates are captured via RC).
+    // Fail fast, before touching anything, if the tax system link is not set up.
+    this.taxApp.assertConfigured();
+
+    // Candidates: individuals without a TIN that have a NIN to check against the
+    // tax system (corporates are captured via RC).
     let candidates = await this.prisma.taxpayer.findMany({
       where: {
         type: 'INDIVIDUAL',
         tinIndex: null,
+        ninIndex: { not: null },
         ...(opts.ids?.length ? { id: { in: opts.ids } } : {}),
       },
       select: { id: true },
@@ -261,23 +312,30 @@ export class TaxNetService {
     // Final hard cap regardless of path.
     candidates = candidates.slice(0, cap);
 
-    let registered = 0;
+    let registered = 0, linked = 0, pending = 0, failed = 0;
+    let firstError: string | null = null;
     const assigned: { id: string; tin: string }[] = [];
     for (const c of candidates) {
       try {
         const r = await this.register(c.id, staffId, {}); // audits each individually
-        assigned.push({ id: r.id, tin: r.tin });
-        registered += 1;
-      } catch { /* skip clashes/races */ }
+        if (r.outcome === 'PENDING_APPROVAL') pending += 1;
+        else if (r.outcome === 'LINKED') { linked += 1; assigned.push({ id: r.id, tin: r.tin! }); }
+        else { registered += 1; assigned.push({ id: r.id, tin: r.tin! }); }
+      } catch (e: any) {
+        failed += 1;
+        firstError = firstError ?? (e?.message ?? 'failed');
+        // The tax system itself is down: stop instead of failing every row.
+        if (e?.getStatus?.() === 503) break;
+      }
     }
 
     await this.audit.log({
       actorType: 'STAFF', actorId: staffId, staffId,
       action: 'AUTO_REGISTER_TAXNET',
       entity: 'Taxpayer', entityId: 'BATCH',
-      afterJson: { registered, minInflow: opts.minInflow ?? null, scopedIds: opts.ids?.length ?? null },
+      afterJson: { registered, linked, pending, failed, minInflow: opts.minInflow ?? null, scopedIds: opts.ids?.length ?? null },
     });
 
-    return { registered, candidates: candidates.length, assigned };
+    return { registered, linked, pending, failed, firstError, candidates: candidates.length, assigned };
   }
 }

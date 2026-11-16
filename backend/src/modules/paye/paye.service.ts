@@ -2,11 +2,7 @@ import { Injectable, BadRequestException, NotFoundException, Logger } from '@nes
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/services/audit.service';
 import { CryptoService } from '../../common/services/crypto.service';
-import {
-  PayeRegistrationProvider,
-  MockPayeRegistrationProvider,
-  TaxAppPayeRegistrationProvider,
-} from './paye-registration.provider';
+import { TaxAppClient } from '../tax-app/tax-app.client';
 
 /**
  * PAYE / employer-registration tracking.
@@ -23,20 +19,13 @@ import {
 @Injectable()
 export class PayeService {
   private readonly logger = new Logger(PayeService.name);
-  private readonly regProvider: PayeRegistrationProvider;
 
   constructor(
     private prisma: PrismaService,
     private audit: AuditService,
     private crypto: CryptoService,
-  ) {
-    // Real Tax-app registration when configured; provisional otherwise.
-    const choice = (process.env.PAYE_REG_PROVIDER || 'mock').toLowerCase();
-    this.regProvider = choice === 'taxapp'
-      ? new TaxAppPayeRegistrationProvider({ baseUrl: process.env.TAX_APP_BASE_URL, apiKey: process.env.TAX_APP_API_KEY })
-      : new MockPayeRegistrationProvider();
-    this.logger.log(`PAYE registration provider: ${this.regProvider.name}`);
-  }
+    private taxApp: TaxAppClient,
+  ) {}
 
   // ─── Bulk push from the Tax app (API-key authenticated) ─────────────────────
   async processJson(
@@ -139,8 +128,9 @@ export class PayeService {
   }
 
   // ─── Register an employer for PAYE (one) ────────────────────────────────────
-  // Uses the configured provider: real Tax-app registration when wired, else a
-  // provisional number in BIZDATA. Only meaningful for corporates.
+  // Registers through the State Tax System's own PAYE registration. FINDATA never
+  // issues a PAYE number itself: if the tax system is not connected or refuses,
+  // this fails and nothing changes. Only meaningful for corporates.
   async registerForPaye(taxpayerId: string, staffId?: string) {
     const tp = await this.prisma.taxpayer.findUnique({
       where: { id: taxpayerId },
@@ -151,8 +141,8 @@ export class PayeService {
     if (tp.payeStatus === 'REGISTERED') throw new BadRequestException('Already PAYE-registered.');
 
     const tin = tp.tinEnc ? this.crypto.decrypt(tp.tinEnc) : null;
-    const result = await this.regProvider.register({
-      taxpayerId: tp.id, businessName: tp.businessName, rcNumber: tp.cacRcNumber, tin,
+    const result = await this.taxApp.registerPaye({
+      businessName: tp.businessName, rcNumber: tp.cacRcNumber, tin, sourceCaseId: tp.id,
     });
 
     const updated = await this.prisma.taxpayer.update({
@@ -161,7 +151,7 @@ export class PayeService {
         payeStatus: 'REGISTERED',
         payeRegNumber: result.payeRegNumber,
         payeVerifiedAt: new Date(),
-        payeSource: result.official ? 'TAX_APP_SYNC' : 'MANUAL',
+        payeSource: 'TAX_APP_SYNC',
       },
       select: { id: true, payeStatus: true, payeRegNumber: true, payeSource: true },
     });
@@ -170,10 +160,10 @@ export class PayeService {
       actorType: 'STAFF', actorId: staffId, staffId,
       action: 'REGISTER_PAYE',
       entity: 'Taxpayer', entityId: tp.id,
-      afterJson: { payeRegNumber: result.payeRegNumber, official: result.official, provider: result.source },
+      afterJson: { payeRegNumber: result.payeRegNumber, employerId: result.employerId ?? null, source: 'TAX_SYSTEM' },
     });
 
-    return { ...updated, official: result.official, provider: result.source };
+    return { ...updated, official: true, provider: 'TAX_APP' as const };
   }
 
   // ─── Bulk / auto register the PAYE-gap corporates ───────────────────────────
@@ -183,6 +173,8 @@ export class PayeService {
     staffId?: string,
     opts: { ids?: string[]; minInflow?: number; limit?: number } = {},
   ) {
+    // Fail fast if the tax system link is not set up, before touching anything.
+    this.taxApp.assertConfigured();
     let candidates = await this.prisma.taxpayer.findMany({
       where: {
         type: 'CORPORATE',
@@ -207,22 +199,28 @@ export class PayeService {
     if (opts.limit && opts.limit > 0) candidates = candidates.slice(0, opts.limit);
 
     let registered = 0, failed = 0;
+    let firstError: string | null = null;
     const assigned: { id: string; payeRegNumber: string }[] = [];
     for (const c of candidates) {
       try {
         const r = await this.registerForPaye(c.id, staffId); // audits each individually
         assigned.push({ id: r.id, payeRegNumber: r.payeRegNumber! });
         registered += 1;
-      } catch { failed += 1; }
+      } catch (e: any) {
+        failed += 1;
+        firstError = firstError ?? (e?.message ?? 'failed');
+        // The tax system itself is down: stop instead of failing every row.
+        if (e?.getStatus?.() === 503) break;
+      }
     }
 
     await this.audit.log({
       actorType: 'STAFF', actorId: staffId, staffId,
       action: 'AUTO_REGISTER_PAYE',
       entity: 'Taxpayer',
-      afterJson: { registered, failed, candidates: candidates.length, minInflow: opts.minInflow ?? null, provider: this.regProvider.name },
+      afterJson: { registered, failed, candidates: candidates.length, minInflow: opts.minInflow ?? null, provider: 'TAX_APP' },
     });
 
-    return { registered, failed, candidates: candidates.length, provider: this.regProvider.name, assigned };
+    return { registered, failed, firstError, candidates: candidates.length, provider: 'TAX_APP', assigned };
   }
 }

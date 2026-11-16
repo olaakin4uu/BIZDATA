@@ -1,0 +1,69 @@
+# Registering taxpayers who are not in the tax net (BIZDATA → Tax App)
+
+FINDATA finds people and businesses that earn money but are not in the State tax
+register. **FINDATA never issues a TIN or PAYE number itself.** It asks the State
+Tax System, and uses only what the Tax System returns.
+
+## Flow (Tax Net → Register)
+
+1. Staff click **Register** on a taxpayer with no TIN (or run **Auto-register**).
+2. FINDATA asks the Tax System whether the taxpayer exists:
+   `GET {TAX_APP_BASE_URL}/identity/resolve?nin=…` (individuals) or `?rcNumber=…`.
+3. Outcome:
+
+| Tax System says | FINDATA does |
+|---|---|
+| `matched: true` + `tin` | Links that real TIN. Nothing is registered. |
+| `matched: false` (a clean no-match) | Calls the registration endpoint below. |
+| Registered now (`tin` returned) | Stores the TIN. |
+| `status: PENDING_APPROVAL` | Stores nothing. Running Register again later finds and links the TIN once approved. |
+| Error, timeout, or link not configured | **Nothing is changed.** A failed lookup is never treated as "not registered". |
+
+Limited liability companies are not registered for income tax (a federal tax);
+they go to **Register PAYE** (see INTEGRATION-PAYE.md). Taxpayers with no NIN and
+no RC number cannot be checked and are refused until their identity is resolved.
+
+## Registration endpoint — individuals and business names (personal income tax)
+
+```
+POST {TAX_APP_BASE_URL}/taxpayers/registrations
+x-api-key: {TAX_APP_API_KEY}
+Idempotency-Key: <uuid>
+```
+
+```jsonc
+{
+  "registrationType": "INDIVIDUAL",      // INDIVIDUAL | BUSINESS_NAME (sole trader / partnership)
+  "taxType": "PIT",
+  "firstName": "Amina", "middleName": null, "lastName": "Yusuf",
+  "dateOfBirth": "1988-04-02",
+  "businessName": null,                  // set for BUSINESS_NAME
+  "nin": "12345678901",                  // BVN is never sent
+  "rcNumber": null,                      // CAC business-name / RC number if there is one
+  "phone": null, "email": null, "address": null, "stateOfResidence": "Kano",
+  "sector": null, "businessType": null,
+  "sourceSystem": "FINDATA",
+  "sourceCaseId": "<BIZDATA taxpayer id>"
+}
+```
+
+Replies FINDATA understands:
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 / 201 | `{ "tin": "…", "taxpayerId": "TP-…", "registeredAt": "…" }` | Registered. |
+| 202 (or any 2xx) | `{ "status": "PENDING_APPROVAL", "taxpayerId": "TP-…" }` | Held for an officer. |
+| 409 | `{ "tin": "…", "taxpayerId": "TP-…" }` | Already registered — FINDATA links to it. |
+
+A TIN returned for a taxpayer is refused if another FINDATA record already holds
+that TIN (possible duplicate record — reviewed by staff, never auto-merged).
+
+## Settings
+
+```
+TAX_APP_BASE_URL=https://<tax-system-host>/api/partner/v1
+TAX_APP_API_KEY=<key issued to FINDATA, registration scope>
+```
+
+Without both, registration (single, bulk and PAYE) is refused with a clear
+message. Every action is written to the audit log; TINs are not written to it.

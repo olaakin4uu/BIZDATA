@@ -41,7 +41,13 @@ export default function TaxNetPage() {
     setBusyId(row.id); setMsg(null);
     try {
       const r = await taxNetApi.register(row.id);
-      setMsg(`${row.name} registered — TIN ${r.tin}`);
+      setMsg(
+        r.outcome === 'PENDING_APPROVAL'
+          ? `${row.name} was sent to the State Tax System; it is waiting for an officer there to approve. No TIN yet.`
+          : r.outcome === 'LINKED'
+            ? `${row.name} is already in the State Tax System — linked to TIN ${r.tin}`
+            : `${row.name} registered with the State Tax System — TIN ${r.tin}`,
+      );
       load();
     } catch (e) { setMsg(extractErrorMessage(e)); }
     finally { setBusyId(null); }
@@ -51,7 +57,7 @@ export default function TaxNetPage() {
     setBusyId(row.id); setMsg(null);
     try {
       const r = await taxNetApi.registerPaye(row.id);
-      setMsg(`${row.name} registered for PAYE — ${r.payeRegNumber}${r.official ? '' : ' (provisional)'}`);
+      setMsg(`${row.name} registered for PAYE with the State Tax System — ${r.payeRegNumber}`);
       load();
     } catch (e) { setMsg(extractErrorMessage(e)); }
     finally { setBusyId(null); }
@@ -60,11 +66,11 @@ export default function TaxNetPage() {
   const [payeBusy, setPayeBusy] = useState(false);
   const autoRegisterPaye = async () => {
     const n = report?.summary.payeGap.count ?? 0;
-    if (!confirm(`Register all ${n} PAYE-gap corporate(s) for PAYE remittance? This uses the ${'configured provider'} (provisional until the Tax app is wired).`)) return;
+    if (!confirm(`Register all ${n} PAYE-gap corporate(s) for PAYE remittance? Each is registered through the State Tax System.`)) return;
     setPayeBusy(true); setMsg(null);
     try {
       const r = await taxNetApi.autoRegisterPaye({});
-      setMsg(`PAYE-registered ${r.registered} corporate(s)${r.failed ? `, ${r.failed} failed` : ''} via ${r.provider}.`);
+      setMsg(`PAYE-registered ${r.registered} corporate(s)${r.failed ? `, ${r.failed} failed${r.firstError ? ` (${r.firstError})` : ''}` : ''} through the State Tax System.`);
       load();
     } catch (e) { setMsg(extractErrorMessage(e)); }
     finally { setPayeBusy(false); }
@@ -261,7 +267,7 @@ export default function TaxNetPage() {
         the action is audited. Provisional TINs should be confirmed against the FIRS registry.
       </p>
 
-      {autoOpen && <AutoRegisterModal onClose={() => setAutoOpen(false)} onDone={(n) => { setMsg(`Auto-registered ${n} taxpayers into the net.`); setAutoOpen(false); load(); }} invisibleCount={s?.invisible.count ?? 0} />}
+      {autoOpen && <AutoRegisterModal onClose={() => setAutoOpen(false)} onDone={(m) => { setMsg(m); setAutoOpen(false); load(); }} invisibleCount={s?.invisible.count ?? 0} />}
       {idOpen && idStatus && <ResolveIdentityModal onClose={() => setIdOpen(false)} status={idStatus}
         onDone={(r) => { setMsg(`Resolved ${r} identities via the BVN→NIN bridge.`); setIdOpen(false); identityApi.status().then(setIdStatus); load(); }} />}
     </PageContainer>
@@ -289,7 +295,7 @@ function IdPip({ on, label }: { on: boolean; label: string }) {
   );
 }
 
-function AutoRegisterModal({ onClose, onDone, invisibleCount }: { onClose: () => void; onDone: (n: number) => void; invisibleCount: number }) {
+function AutoRegisterModal({ onClose, onDone, invisibleCount }: { onClose: () => void; onDone: (message: string) => void; invisibleCount: number }) {
   const [minInflow, setMinInflow] = useState('');
   const [limit, setLimit] = useState('');
   const [busy, setBusy] = useState(false);
@@ -302,7 +308,13 @@ function AutoRegisterModal({ onClose, onDone, invisibleCount }: { onClose: () =>
         minInflow: minInflow ? Number(minInflow) : undefined,
         limit: limit ? Number(limit) : undefined,
       });
-      onDone(r.registered);
+      const parts = [
+        r.linked ? `${r.linked} already in the tax system (linked)` : '',
+        r.registered ? `${r.registered} newly registered` : '',
+        r.pending ? `${r.pending} waiting for tax-system approval` : '',
+        r.failed ? `${r.failed} failed${r.firstError ? ` (${r.firstError})` : ''}` : '',
+      ].filter(Boolean);
+      onDone(parts.length ? `Tax net: ${parts.join(', ')}.` : 'Nothing to register.');
     } catch (e) { setError(extractErrorMessage(e)); setBusy(false); }
   };
 
@@ -319,7 +331,7 @@ function AutoRegisterModal({ onClose, onDone, invisibleCount }: { onClose: () =>
       }
     >
       <p className="-mt-1 mb-3 text-xs text-[var(--ink-3)]">
-        Assigns a provisional TIN to registerable individuals (no TIN on file).
+        Checks each individual (with a NIN, no TIN on file) against the State Tax System. If they are already there, FINDATA links their real TIN; if not, it asks the tax system to register them. FINDATA never issues a TIN itself.
       </p>
       <div className="space-y-4">
         <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700">

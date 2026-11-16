@@ -54,16 +54,16 @@ export const taxNetApi = {
     apiFetch<{ id: string; payeRegNumber: string; official: boolean; provider: string }>(`/paye/register/${taxpayerId}`, { method: 'POST', body: {} }),
 
   autoRegisterPaye: (opts: { ids?: string[]; minInflow?: number; limit?: number } = {}) =>
-    apiFetch<{ registered: number; failed: number; candidates: number; provider: string }>(`/paye/auto-register`, { method: 'POST', body: opts }),
+    apiFetch<{ registered: number; failed: number; firstError: string | null; candidates: number; provider: string }>(`/paye/auto-register`, { method: 'POST', body: opts }),
 
   register: (id: string, tin?: string) =>
-    apiFetch<{ id: string; tin: string; netStatus: NetStatus }>(`/tax-net/register/${id}`, {
+    apiFetch<{ id: string; tin: string | null; netStatus: NetStatus; outcome: 'LINKED' | 'REGISTERED' | 'PENDING_APPROVAL' | 'MANUAL_LINK' }>(`/tax-net/register/${id}`, {
       method: 'POST',
       body: tin ? { tin } : {},
     }),
 
   autoRegister: (opts: { ids?: string[]; minInflow?: number; limit?: number } = {}) =>
-    apiFetch<{ registered: number; candidates: number; assigned: { id: string; tin: string }[] }>('/tax-net/auto-register', {
+    apiFetch<{ registered: number; linked: number; pending: number; failed: number; firstError: string | null; candidates: number; assigned: { id: string; tin: string }[] }>('/tax-net/auto-register', {
       method: 'POST',
       body: opts,
     }),
