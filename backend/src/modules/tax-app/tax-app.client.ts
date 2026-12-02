@@ -144,11 +144,19 @@ export class TaxAppClient {
   static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: string }> = [
     // Taxpayer registry, delta sync. The documentation has no filter by NIN, TIN or RC number: it is paged, not looked up.
     { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
+    // One taxpayer by TIN. {tin} stands for one path segment. 404 means "no such record".
+    { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
   ];
 
+  /** A published path matches exactly, except that {name} stands for one non-empty path segment. */
   private specifiedEntry(method: string, path: string) {
     const bare = path.split('?')[0];
-    return TaxAppClient.specifiedEndpoints.find((e) => e.method === method && e.path === bare);
+    return TaxAppClient.specifiedEndpoints.find((e) => {
+      if (e.method !== method) return false;
+      if (!e.path.includes('{')) return e.path === bare;
+      const want = e.path.split('/'); const have = bare.split('/');
+      return want.length === have.length && want.every((seg, i) => (seg.startsWith('{') && seg.endsWith('}') ? have[i].length > 0 : seg === have[i]));
+    });
   }
 
   private get baseUrl() { return (process.env.TAX_APP_BASE_URL || '').replace(/\/$/, ''); }
@@ -302,6 +310,22 @@ export class TaxAppClient {
       data: page.data as TaxAppTaxpayer[],
       meta: { count: Number(page.meta.count ?? page.data.length), nextCursor: page.meta.nextCursor ?? null, hasMore: page.meta.hasMore, asOf: page.meta.asOf },
     };
+  }
+
+  /**
+   * One taxpayer by TIN (GET /taxpayers/{tin}). A 404 is the tax system's own answer, "no such record", and gives null;
+   * anything else that is not a success throws, so a failed call is never read as "not registered".
+   */
+  async getTaxpayerByTin(tin: string): Promise<TaxAppTaxpayer | null> {
+    const clean = String(tin ?? '').trim();
+    if (!clean || clean.includes('/')) throw new ServiceUnavailableException('A TIN is needed to look a taxpayer up.');
+    const r = await this.call('GET', `/taxpayers/${encodeURIComponent(clean)}`);
+    if (r.status === 404) return null;
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the taxpayer lookup', r);
+    if (!r.data?.data || typeof r.data.data !== 'object' || !r.data.data.id) {
+      throw new ServiceUnavailableException('The State Tax System returned an unreadable taxpayer.');
+    }
+    return r.data.data as TaxAppTaxpayer;
   }
 
   /**

@@ -30,8 +30,11 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
     delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET;
   });
 
-  it('is the only call on the published list, and needs the taxpayers.read permission', () => {
-    expect(TaxAppClient.specifiedEndpoints).toEqual([{ method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' }]);
+  it('and GET /taxpayers/{tin} are the only calls on the published list, both needing taxpayers.read', () => {
+    expect(TaxAppClient.specifiedEndpoints).toEqual([
+      { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
+      { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
+    ]);
   });
 
   it('signs in for taxpayers.read and sends only the filters it was given', async () => {
@@ -109,5 +112,49 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
   it('refuses an answer that is not a page', async () => {
     fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(200, { hello: 'world' }));
     await expect(client.listTaxpayers()).rejects.toThrow(/unreadable taxpayer page/);
+  });
+
+  describe('GET /taxpayers/{tin}', () => {
+    const one = (extra: any = {}) => reply(200, { data: { id: '4', tin: '2403100000002', nin: '12345678901', type: 'INDIVIDUAL', status: 'ACTIVE', deleted: false, updatedAt: '2024-11-06T15:39:37.000000Z', ...extra } });
+
+    it('reads one taxpayer, asking for taxpayers.read and putting the TIN in the path', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(one());
+      const r = await client.getTaxpayerByTin(' 2403100000002 ');
+      expect(r).toMatchObject({ id: '4', tin: '2403100000002', status: 'ACTIVE' });
+      expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get('scope')).toBe('taxpayers.read');
+      expect(String(apiCalls()[0][0])).toBe('https://tax.example/api/partner/v1/taxpayers/2403100000002');
+      expect(apiCalls()[0][1].method).toBe('GET');
+    });
+
+    it('treats a 404 as the tax system saying "no such record": null, not an error', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record', requestId: 'r-3' } }));
+      expect(await client.getTaxpayerByTin('9999999999999')).toBeNull();
+    });
+
+    it('does not read any other failure as "not found"', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(401, { error: { code: 'UNAUTHORIZED', message: 'x' } }))
+        .mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(500, {}));
+      await expect(client.getTaxpayerByTin('2403100000002')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      client = new TaxAppClient();
+      fetchMock.mockReset().mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(503, {}));
+      await expect(client.getTaxpayerByTin('2403100000002')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    });
+
+    it('refuses an empty TIN or one that would change the path, before anything is sent', async () => {
+      await expect(client.getTaxpayerByTin('')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(client.getTaxpayerByTin('1/../2')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses an answer without a taxpayer in it', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(200, { data: null }));
+      await expect(client.getTaxpayerByTin('2403100000002')).rejects.toThrow(/unreadable taxpayer/);
+    });
+
+    it('still refuses every call that is not published (registration, lookup by NIN, returns)', async () => {
+      await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' })).rejects.toThrow(/published specification/);
+      await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/published specification/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 });
