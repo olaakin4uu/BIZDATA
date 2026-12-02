@@ -146,6 +146,8 @@ export class TaxAppClient {
     { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
     // One taxpayer by TIN. {tin} stands for one path segment. 404 means "no such record".
     { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
+    // One company by CAC RC number. They accept it with or without "RC" and ignore leading zeros; it is sent as given.
+    { method: 'GET', path: '/taxpayers/by-rc/{rcNumber}', scope: 'taxpayers.read' },
   ];
 
   /** A published path matches exactly, except that {name} stands for one non-empty path segment. */
@@ -319,7 +321,22 @@ export class TaxAppClient {
   async getTaxpayerByTin(tin: string): Promise<TaxAppTaxpayer | null> {
     const clean = String(tin ?? '').trim();
     if (!clean || clean.includes('/')) throw new ServiceUnavailableException('A TIN is needed to look a taxpayer up.');
-    const r = await this.call('GET', `/taxpayers/${encodeURIComponent(clean)}`);
+    return this.getOneTaxpayer(`/taxpayers/${encodeURIComponent(clean)}`);
+  }
+
+  /**
+   * One company by CAC RC number (GET /taxpayers/by-rc/{rcNumber}). The tax system accepts the number with or without
+   * "RC" and ignores leading zeros, so it is passed on as given. A 404 ("no such record") gives null.
+   */
+  async getTaxpayerByRcNumber(rcNumber: string): Promise<TaxAppTaxpayer | null> {
+    const clean = String(rcNumber ?? '').trim();
+    if (!clean || clean.includes('/')) throw new ServiceUnavailableException('An RC number is needed to look a company up.');
+    return this.getOneTaxpayer(`/taxpayers/by-rc/${encodeURIComponent(clean)}`);
+  }
+
+  /** A single-taxpayer answer: { data: {...} }; 404 is "no such record"; anything else that is not a success throws. */
+  private async getOneTaxpayer(path: string): Promise<TaxAppTaxpayer | null> {
+    const r = await this.call('GET', path);
     if (r.status === 404) return null;
     if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the taxpayer lookup', r);
     if (!r.data?.data || typeof r.data.data !== 'object' || !r.data.data.id) {

@@ -30,10 +30,11 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
     delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET;
   });
 
-  it('and GET /taxpayers/{tin} are the only calls on the published list, both needing taxpayers.read', () => {
+  it('GET /taxpayers/{tin} and GET /taxpayers/by-rc/{rcNumber} are the only calls on the published list, all needing taxpayers.read', () => {
     expect(TaxAppClient.specifiedEndpoints).toEqual([
       { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
       { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
+      { method: 'GET', path: '/taxpayers/by-rc/{rcNumber}', scope: 'taxpayers.read' },
     ]);
   });
 
@@ -154,6 +155,41 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
     it('still refuses every call that is not published (registration, lookup by NIN, returns)', async () => {
       await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' })).rejects.toThrow(/published specification/);
       await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/published specification/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET /taxpayers/by-rc/{rcNumber}', () => {
+    const company = reply(200, { data: { id: '8', tin: '2403100000008', rcNumber: '1804528', type: 'CORPORATE', status: 'ACTIVE', deleted: false, updatedAt: '2024-11-06T15:39:37.000000Z' } });
+
+    it('reads one company, passing the RC number on as given', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(company);
+      const r = await client.getTaxpayerByRcNumber(' RC0001804528 ');
+      expect(r).toMatchObject({ id: '8', type: 'CORPORATE' });
+      expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get('scope')).toBe('taxpayers.read');
+      expect(String(apiCalls()[0][0])).toBe('https://tax.example/api/partner/v1/taxpayers/by-rc/RC0001804528');
+    });
+
+    it('treats a 404 as "no such record": null', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+      expect(await client.getTaxpayerByRcNumber('1804528')).toBeNull();
+    });
+
+    it('passes on a 400 in the tax system\'s words and never reads it as "not found"', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(400, { error: { code: 'VALIDATION_FAILED', message: 'bad rc', requestId: 'r-9' } }));
+      await expect(client.getTaxpayerByRcNumber('??')).rejects.toThrow(/bad rc.*r-9/);
+    });
+
+    it('refuses an empty RC number or one that would change the path, before anything is sent', async () => {
+      await expect(client.getTaxpayerByRcNumber('')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(client.getTaxpayerByRcNumber('1/2')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('does not open the door to by-nin or anything else that is not published', async () => {
+      // a path the documentation has not shown, even one shaped like the published ones
+      await expect((client as any).call('GET', '/taxpayers/by-nin/12345678901')).rejects.toThrow(/published specification/);
+      await expect((client as any).call('GET', '/returns?year=2026')).rejects.toThrow(/published specification/);
       expect(fetchMock).not.toHaveBeenCalled();
     });
   });
