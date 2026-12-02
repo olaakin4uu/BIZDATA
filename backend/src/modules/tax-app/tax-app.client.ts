@@ -148,6 +148,8 @@ export class TaxAppClient {
     { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
     // One company by CAC RC number. They accept it with or without "RC" and ignore leading zeros; it is sent as given.
     { method: 'GET', path: '/taxpayers/by-rc/{rcNumber}', scope: 'taxpayers.read' },
+    // One individual by NIN.
+    { method: 'GET', path: '/taxpayers/by-nin/{nin}', scope: 'taxpayers.read' },
   ];
 
   /** A published path matches exactly, except that {name} stands for one non-empty path segment. */
@@ -334,6 +336,13 @@ export class TaxAppClient {
     return this.getOneTaxpayer(`/taxpayers/by-rc/${encodeURIComponent(clean)}`);
   }
 
+  /** One individual by NIN (GET /taxpayers/by-nin/{nin}). A 404 ("no such record") gives null. */
+  async getTaxpayerByNin(nin: string): Promise<TaxAppTaxpayer | null> {
+    const clean = String(nin ?? '').trim();
+    if (!clean || clean.includes('/')) throw new ServiceUnavailableException('A NIN is needed to look an individual up.');
+    return this.getOneTaxpayer(`/taxpayers/by-nin/${encodeURIComponent(clean)}`);
+  }
+
   /** A single-taxpayer answer: { data: {...} }; 404 is "no such record"; anything else that is not a success throws. */
   private async getOneTaxpayer(path: string): Promise<TaxAppTaxpayer | null> {
     const r = await this.call('GET', path);
@@ -364,23 +373,20 @@ export class TaxAppClient {
   }
 
   /**
-   * Is this person/business already in the tax system? A clean "not found" is a
-   * real answer (→ register). Anything else (error, timeout) throws, so a failed
-   * lookup is never mistaken for "not registered".
+   * Is this person/business already in the tax system? Asked of the published by-NIN and by-RC calls. A 404 is a real
+   * "not found" (the caller may go on to register). A record that cannot safely be linked (deleted, merged into another,
+   * or without a TIN), an error or a timeout all throw, so none of them is ever mistaken for "not registered".
    */
   async lookup(q: TaxAppLookupQuery): Promise<TaxAppLookupResult> {
-    const qs = new URLSearchParams();
-    if (q.nin) qs.set('nin', q.nin); else if (q.rcNumber) qs.set('rcNumber', q.rcNumber);
-    if (![...qs.keys()].length) throw new ServiceUnavailableException('Nothing to look up: the taxpayer has no NIN or RC number.');
-    const { status, data } = await this.call('GET', `/identity/resolve?${qs.toString()}`);
-    if (status >= 200 && status < 300) {
-      if (data?.matched === false) return { found: false };
-      if (data?.matched === true && data?.tin) {
-        return { found: true, tin: String(data.tin), taxpayerId: data.taxpayerId, status: data.status };
-      }
-      throw new ServiceUnavailableException('The State Tax System returned an unreadable lookup answer.');
-    }
-    throw new ServiceUnavailableException(`The State Tax System lookup failed (HTTP ${status}). Nothing was registered.`);
+    let tp: TaxAppTaxpayer | null;
+    if (q.nin) tp = await this.getTaxpayerByNin(q.nin);
+    else if (q.rcNumber) tp = await this.getTaxpayerByRcNumber(q.rcNumber);
+    else throw new ServiceUnavailableException('Nothing to look up: the taxpayer has no NIN or RC number.');
+    if (!tp) return { found: false };
+    if (tp.deleted === true) throw new ServiceUnavailableException('The State Tax System has this record marked deleted; it was not linked. Nothing was registered.');
+    if (tp.mergedIntoId) throw new ServiceUnavailableException(`The State Tax System has merged this record into another (${tp.mergedIntoId}); it was not linked. Nothing was registered.`);
+    if (!tp.tin) throw new ServiceUnavailableException('The State Tax System returned a record without a TIN; it was not linked. Nothing was registered.');
+    return { found: true, tin: String(tp.tin), taxpayerId: tp.id, status: tp.status };
   }
 
   /** Register an individual / business name for personal income tax. */

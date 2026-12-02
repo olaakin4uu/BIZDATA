@@ -30,11 +30,12 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
     delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET;
   });
 
-  it('GET /taxpayers/{tin} and GET /taxpayers/by-rc/{rcNumber} are the only calls on the published list, all needing taxpayers.read', () => {
+  it('the registry list and the by-TIN, by-RC and by-NIN lookups are the only calls on the published list, all needing taxpayers.read', () => {
     expect(TaxAppClient.specifiedEndpoints).toEqual([
       { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
       { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
       { method: 'GET', path: '/taxpayers/by-rc/{rcNumber}', scope: 'taxpayers.read' },
+      { method: 'GET', path: '/taxpayers/by-nin/{nin}', scope: 'taxpayers.read' },
     ]);
   });
 
@@ -152,9 +153,9 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
       await expect(client.getTaxpayerByTin('2403100000002')).rejects.toThrow(/unreadable taxpayer/);
     });
 
-    it('still refuses every call that is not published (registration, lookup by NIN, returns)', async () => {
+    it('still refuses every call that is not published (registration, PAYE registration, returns)', async () => {
       await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' })).rejects.toThrow(/published specification/);
-      await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/published specification/);
+      await expect(client.registerPaye({ businessName: 'X Ltd', rcNumber: 'RC1', tin: null, sourceCaseId: 'c2' })).rejects.toThrow(/published specification/);
       expect(fetchMock).not.toHaveBeenCalled();
     });
   });
@@ -186,11 +187,62 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    it('does not open the door to by-nin or anything else that is not published', async () => {
-      // a path the documentation has not shown, even one shaped like the published ones
-      await expect((client as any).call('GET', '/taxpayers/by-nin/12345678901')).rejects.toThrow(/published specification/);
+    it('does not open the door to anything else that is not published', async () => {
+      // paths the documentation has not shown, even ones shaped like the published ones
+      await expect((client as any).call('GET', '/identity/resolve?nin=12345678901')).rejects.toThrow(/published specification/);
+      await expect((client as any).call('GET', '/taxpayers/by-nin/1/extra')).rejects.toThrow(/published specification/);
       await expect((client as any).call('GET', '/returns?year=2026')).rejects.toThrow(/published specification/);
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('GET /taxpayers/by-nin/{nin} and lookup()', () => {
+    const person = (extra: any = {}) => reply(200, { data: { id: '4', tin: '2403100000002', nin: '12345678901', type: 'INDIVIDUAL', status: 'ACTIVE', deleted: false, updatedAt: '2024-11-06T15:39:37.000000Z', ...extra } });
+    const notFound = () => reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } });
+
+    it('reads one individual by NIN', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(person());
+      const r = await client.getTaxpayerByNin(' 12345678901 ');
+      expect(r).toMatchObject({ id: '4', tin: '2403100000002' });
+      expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get('scope')).toBe('taxpayers.read');
+      expect(String(apiCalls()[0][0])).toBe('https://tax.example/api/partner/v1/taxpayers/by-nin/12345678901');
+    });
+
+    it('a 404 is "no such record"; an empty NIN or one with a slash is refused before anything is sent', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(notFound());
+      expect(await client.getTaxpayerByNin('12345678901')).toBeNull();
+      fetchMock.mockReset();
+      await expect(client.getTaxpayerByNin('')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(client.getTaxpayerByNin('1/2')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('lookup by NIN: found gives the real TIN, 404 gives not found', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(person());
+      expect(await client.lookup({ nin: '12345678901' })).toEqual({ found: true, tin: '2403100000002', taxpayerId: '4', status: 'ACTIVE' });
+      fetchMock.mockResolvedValueOnce(notFound());
+      expect(await client.lookup({ nin: '10987654321' })).toEqual({ found: false });
+    });
+
+    it('lookup by RC number uses the by-RC call, and a NIN wins when both are given', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(person({ type: 'CORPORATE' }));
+      await client.lookup({ rcNumber: 'RC1804528' });
+      expect(String(apiCalls()[0][0])).toContain('/taxpayers/by-rc/RC1804528');
+      fetchMock.mockResolvedValueOnce(person());
+      await client.lookup({ nin: '12345678901', rcNumber: 'RC1804528' });
+      expect(String(apiCalls()[1][0])).toContain('/taxpayers/by-nin/12345678901');
+    });
+
+    it('lookup never turns a problem into "not found": deleted, merged, no TIN, a failed call', async () => {
+      fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(person({ deleted: true }));
+      await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/marked deleted/);
+      fetchMock.mockResolvedValueOnce(person({ mergedIntoId: '77' }));
+      await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/merged this record into another \(77\)/);
+      fetchMock.mockResolvedValueOnce(person({ tin: null }));
+      await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/without a TIN/);
+      fetchMock.mockResolvedValueOnce(reply(500, {}));
+      await expect(client.lookup({ nin: '12345678901' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(client.lookup({})).rejects.toThrow(/no NIN or RC number/);
     });
   });
 });
