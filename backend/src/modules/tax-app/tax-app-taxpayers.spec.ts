@@ -30,7 +30,7 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
     delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET;
   });
 
-  it('the registry list, the by-TIN, by-RC and by-NIN lookups, returns, payments and the identity check are the only calls on the published list', () => {
+  it('exactly the calls the State Tax System has published are on the list', () => {
     expect(TaxAppClient.specifiedEndpoints).toEqual([
       { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
       { method: 'GET', path: '/taxpayers/{tin}', scope: 'taxpayers.read' },
@@ -40,6 +40,14 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
       { method: 'GET', path: '/payments', scope: 'payments.read' },
       { method: 'GET', path: '/identity/resolve', scope: 'taxpayers.read' },
       { method: 'POST', path: '/identity/resolve/bulk', scope: 'taxpayers.read' },
+      { method: 'POST', path: '/taxpayers/registrations', scope: 'registrations.write' },
+      { method: 'POST', path: '/taxpayers/registrations/bulk', scope: 'registrations.write' },
+      { method: 'POST', path: '/paye/registrations', scope: 'registrations.write' },
+      { method: 'POST', path: '/paye/registrations/bulk', scope: 'registrations.write' },
+      { method: 'GET', path: '/registrations', scope: 'registrations.write' },
+      { method: 'GET', path: '/registrations/{registrationId}', scope: 'registrations.write' },
+      { method: 'GET', path: '/sync/manifest', scope: 'taxpayers.read returns.read payments.read' },
+      { method: 'GET', path: '/health', scope: null },
     ]);
   });
 
@@ -157,9 +165,9 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
       await expect(client.getTaxpayerByTin('2403100000002')).rejects.toThrow(/unreadable taxpayer/);
     });
 
-    it('still refuses every call that is not published (registration, PAYE registration)', async () => {
-      await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' })).rejects.toThrow(/published specification/);
-      await expect(client.registerPaye({ businessName: 'X Ltd', rcNumber: 'RC1', tin: null, sourceCaseId: 'c2' })).rejects.toThrow(/published specification/);
+    it('still refuses a call that is not published, even one shaped like the published ones', async () => {
+      await expect((client as any).call('GET', '/paye/registrations/3fa85f64-5717-4562-b3fc-2c963f66afa6')).rejects.toThrow(/published specification/);
+      await expect((client as any).call('POST', '/taxpayers/{tin}')).rejects.toThrow(/published specification/);
       expect(fetchMock).not.toHaveBeenCalled();
     });
   });
@@ -193,9 +201,9 @@ describe('TaxAppClient — GET /taxpayers (published)', () => {
 
     it('does not open the door to anything else that is not published', async () => {
       // paths the documentation has not shown, even ones shaped like the published ones
-      await expect((client as any).call('POST', '/taxpayers/registrations')).rejects.toThrow(/published specification/);
+      await expect((client as any).call('GET', '/taxpayers/registrations/3fa85f64-5717-4562-b3fc-2c963f66afa6')).rejects.toThrow(/published specification/);
       await expect((client as any).call('GET', '/taxpayers/by-nin/1/extra')).rejects.toThrow(/published specification/);
-      await expect((client as any).call('GET', '/sync/manifest')).rejects.toThrow(/published specification/);
+      await expect((client as any).call('GET', '/sync/history')).rejects.toThrow(/published specification/);
       expect(fetchMock).not.toHaveBeenCalled();
     });
   });

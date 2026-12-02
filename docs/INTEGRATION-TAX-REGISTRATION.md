@@ -1,3 +1,8 @@
+> **Update (2 Dec 2026): the tax system's published specification replaces what is described below.** Registration is a
+> *request*: every one waits for a KIRS officer's approval, no TIN is returned until they decide, and the decision is read
+> back from `GET /registrations`. Required fields, headers and replies are in `INTEGRATION-KIRS-PARTNER-API.md`, which wins
+> wherever the two differ.
+
 # Registering taxpayers who are not in the tax net (BIZDATA → Tax App)
 
 FINDATA finds people and businesses that earn money but are not in the State tax

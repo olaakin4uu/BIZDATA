@@ -1,5 +1,5 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { createHash } from 'crypto';
 
 /**
  * The State Tax Administration System is the ONLY place a TIN or PAYE number can
@@ -159,22 +159,45 @@ export interface TaxAppRegisterTaxpayerInput {
   phone?: string | null; email?: string | null; address?: string | null;
   stateOfResidence?: string | null;
   sector?: string | null; businessType?: string | null;
+  gender?: 'M' | 'F' | null;
+  city?: string | null;
+  /** Kano LGA code, a whole number. The tax system REQUIRES it for every registration. */
+  lgaCode?: number | null;
+  occupation?: string | null;
+  /** BUSINESS_NAME only; the tax system requires both: SOLE_PROPRIETOR or PARTNERSHIP, and the proprietors. */
+  legalForm?: 'SOLE_PROPRIETOR' | 'PARTNERSHIP' | null;
+  proprietors?: { firstName: string; middleName?: string | null; lastName: string; nin?: string | null }[] | null;
+  /** Taxpayer address. The tax system REQUIRES it. */
   sourceCaseId: string;
 }
 export interface TaxAppRegisterTaxpayerResult {
-  /** REGISTERED = real TIN issued now; PENDING_APPROVAL = tax system officer must approve first. */
+  /**
+   * PENDING_APPROVAL: a KIRS officer must approve first, so there is no TIN yet (always the answer for a new request).
+   * REGISTERED: the person was already registered, and `tin` is the existing one.
+   */
   status: 'REGISTERED' | 'PENDING_APPROVAL';
   tin?: string;
   taxpayerId?: string;
-  registeredAt?: string;
+  /** The tax system's id for the request, to ask about its decision later. */
+  registrationId?: string;
   /** true when the tax system found the person was already registered and returned the existing TIN. */
   alreadyRegistered?: boolean;
 }
 
 export interface TaxAppRegisterPayeInput {
   businessName: string | null; rcNumber: string | null; tin: string | null; sourceCaseId: string;
+  /** The tax system REQUIRES the address, the Kano LGA code and the estimated number of employees. */
+  address?: string | null; lgaCode?: number | null; estimatedEmployees?: number | null;
+  phone?: string | null; email?: string | null; city?: string | null; state?: string | null;
+  sector?: string | null; natureOfBusiness?: string | null;
 }
-export interface TaxAppRegisterPayeResult { payeRegNumber: string; employerId?: string }
+export interface TaxAppRegisterPayeResult {
+  /** PENDING_APPROVAL: waiting for an officer. REGISTERED: already registered; `payeRegNumber` is the company's TIN (eeziTax has no separate PAYE number). */
+  status: 'REGISTERED' | 'PENDING_APPROVAL';
+  payeRegNumber?: string;
+  employerId?: string;
+  registrationId?: string;
+}
 
 /** Shape FINDATA keeps for a taxpayer, as far as registration needs it. */
 export interface RegistrableTaxpayer {
@@ -183,6 +206,10 @@ export interface RegistrableTaxpayer {
   dateOfBirth: Date | null; businessName: string | null; cacRcNumber: string | null;
   phone: string | null; email: string | null; address: string | null;
   stateOfResidence: string | null; sector: string | null; businessType: string | null;
+  /** Not held by FINDATA yet; passed on as soon as a taxpayer record carries them. The tax system requires the LGA code. */
+  lgaCode?: number | null; gender?: 'M' | 'F' | null; city?: string | null; occupation?: string | null;
+  legalForm?: 'SOLE_PROPRIETOR' | 'PARTNERSHIP' | null;
+  proprietors?: { firstName: string; middleName?: string | null; lastName: string; nin?: string | null }[] | null;
 }
 
 /** One place that decides what FINDATA tells the tax system about a taxpayer (BVN is never sent). */
@@ -196,6 +223,8 @@ export function toRegistrationInput(tp: RegistrableTaxpayer, nin: string | null)
     phone: tp.phone, email: tp.email, address: tp.address,
     stateOfResidence: tp.stateOfResidence,
     sector: tp.sector, businessType: tp.businessType,
+    lgaCode: tp.lgaCode ?? null, gender: tp.gender ?? null, city: tp.city ?? null, occupation: tp.occupation ?? null,
+    legalForm: tp.legalForm ?? null, proprietors: tp.proprietors ?? null,
     sourceCaseId: tp.id,
   };
 }
@@ -204,11 +233,94 @@ export interface TaxAppBulkLookupItem { ref: string; nin?: string | null; rcNumb
 export interface TaxAppBulkLookupResult { ref: string; found: boolean; tin?: string; taxpayerId?: string }
 export interface TaxAppBulkRegisterResult {
   ref: string;
-  /** REGISTERED / ALREADY_REGISTERED carry a real TIN; PENDING_APPROVAL waits for an officer; ERROR failed. */
-  status: 'REGISTERED' | 'ALREADY_REGISTERED' | 'PENDING_APPROVAL' | 'ERROR';
-  tin?: string; taxpayerId?: string; error?: string;
+  /** ALREADY_REGISTERED carries the existing TIN; PENDING_APPROVAL waits for an officer (no TIN yet); ERROR failed. */
+  status: 'ALREADY_REGISTERED' | 'PENDING_APPROVAL' | 'ERROR';
+  tin?: string; taxpayerId?: string; registrationId?: string; error?: string;
 }
-export interface TaxAppBulkPayeResult { ref: string; ok: boolean; payeRegNumber?: string; employerId?: string; error?: string }
+export interface TaxAppBulkPayeResult {
+  ref: string;
+  status: 'REGISTERED' | 'PENDING_APPROVAL' | 'ERROR';
+  /** true only when the company is already registered and `payeRegNumber` (its TIN) is known. */
+  ok: boolean;
+  payeRegNumber?: string; employerId?: string; registrationId?: string; error?: string;
+}
+
+/** A registration request as the State Tax System documents it. */
+export interface TaxAppRegistration {
+  registrationId: string;
+  type?: string | null;
+  status: 'PENDING_APPROVAL' | 'REGISTERED' | 'REJECTED' | 'DUPLICATE' | string;
+  sourceSystem?: string | null; sourceReference?: string | null;
+  name?: string | null; taxpayerId?: string | null; tin?: string | null; taxpayerStatus?: string | null;
+  registrationDate?: string | null; taxOffice?: string | null;
+  /** For a company PAYE registration this is the company's TIN. */
+  payeNumber?: string | null; employerId?: string | null;
+  reason?: string | null;
+  submittedAt?: string | null; decidedAt?: string | null; updatedAt?: string | null;
+}
+export interface TaxAppRegistrationPage {
+  data: TaxAppRegistration[];
+  meta: { count: number; nextCursor: string | null; hasMore: boolean; asOf?: string };
+}
+/** The filters the documentation lists for GET /registrations, and no others. */
+export interface TaxAppRegistrationQuery {
+  updatedSince?: string;
+  limit?: number;
+  cursor?: string;
+  status?: 'PENDING_APPROVAL' | 'REGISTERED' | 'REJECTED' | 'DUPLICATE';
+}
+
+export interface TaxAppDatasetCount { records: number; deleted: number; active: number; latestUpdatedAt: string | null }
+/** GET /sync/manifest: pull with updatedUntil=<asOf> and compare the count with `records`. Only datasets the token can read appear. */
+export interface TaxAppSyncManifest {
+  asOf: string;
+  taxpayers?: TaxAppDatasetCount; returns?: TaxAppDatasetCount; payments?: TaxAppDatasetCount;
+}
+export interface TaxAppHealth { status: string; environment: string; version: string; time: string }
+
+const blank = (v: unknown): boolean =>
+  v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
+
+/**
+ * The fields the State Tax System REQUIRES for an individual or business-name registration (its schemas
+ * IndividualRegistration and BusinessNameRegistration), by name as they are sent. Empty when the request is complete.
+ */
+export function missingTaxpayerFields(i: TaxAppRegisterTaxpayerInput): string[] {
+  const need: Record<string, unknown> = i.registrationType === 'INDIVIDUAL'
+    ? { firstName: i.firstName, lastName: i.lastName, dateOfBirth: i.dateOfBirth, nin: i.nin, phone: i.phone, address: i.address, lgaCode: i.lgaCode }
+    : { businessName: i.businessName, legalForm: i.legalForm, natureOfBusiness: i.businessType, proprietors: i.proprietors, phone: i.phone, address: i.address, lgaCode: i.lgaCode };
+  const missing = Object.entries(need).filter(([, v]) => blank(v)).map(([k]) => k);
+  if (!blank(i.lgaCode) && !Number.isInteger(i.lgaCode)) missing.push('lgaCode (a whole number)');
+  return missing;
+}
+
+/** The same for a company PAYE registration (CompanyPayeRegistration). */
+export function missingPayeFields(i: TaxAppRegisterPayeInput): string[] {
+  const need: Record<string, unknown> = { businessName: i.businessName, rcNumber: i.rcNumber, address: i.address, lgaCode: i.lgaCode, estimatedEmployees: i.estimatedEmployees };
+  const missing = Object.entries(need).filter(([, v]) => blank(v)).map(([k]) => k);
+  if (!blank(i.lgaCode) && !Number.isInteger(i.lgaCode)) missing.push('lgaCode (a whole number)');
+  if (!blank(i.estimatedEmployees) && !Number.isInteger(i.estimatedEmployees)) missing.push('estimatedEmployees (a whole number)');
+  return missing;
+}
+
+const incomplete = (what: string, missing: string[]): string =>
+  `Cannot ask the State Tax System to register this ${what}: it requires ${missing.join(', ')}, which FINDATA does not hold for it yet. Nothing was sent.`;
+
+/** Drops empty values: a field FINDATA does not hold is left out of a request rather than sent blank. */
+function prune(o: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+}
+
+/**
+ * The same key for the same case, every time (a version-5-style UUID from the case reference), so a retry after a
+ * timeout is the tax system's replay and not a second registration.
+ */
+export function idempotencyKeyFor(kind: 'pit' | 'paye', ref: string): string {
+  const h = createHash('sha1').update(`FINDATA:${kind}:${ref}`).digest();
+  h[6] = (h[6] & 0x0f) | 0x50; h[8] = (h[8] & 0x3f) | 0x80;
+  const x = h.subarray(0, 16).toString('hex');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20, 32)}`;
+}
 
 @Injectable()
 export class TaxAppClient {
@@ -221,7 +333,7 @@ export class TaxAppClient {
    * call to it is refused here and never leaves FINDATA. The sign-in (/oauth/token) is published and is not listed.
    * Paths are the part after TAX_APP_BASE_URL, without the query string.
    */
-  static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: string }> = [
+  static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: string | null }> = [
     // Taxpayer registry, delta sync. The documentation has no filter by NIN, TIN or RC number: it is paged, not looked up.
     { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
     // One taxpayer by TIN. {tin} stands for one path segment. 404 means "no such record".
@@ -240,6 +352,21 @@ export class TaxAppClient {
     // Up to 500 at once: { items: [{ ref, nin | rcNumber }] } -> { data: [one result per item, in order], meta: { count } }.
     // A bad item gets an error entry and the batch continues; more than 500 is 413.
     { method: 'POST', path: '/identity/resolve/bulk', scope: 'taxpayers.read' },
+    // Registration. Every request waits for a KIRS officer's approval: no TIN exists until they decide. A single call takes
+    // an Idempotency-Key header (UUID); the bulk calls take an idempotencyKey in each item.
+    { method: 'POST', path: '/taxpayers/registrations', scope: 'registrations.write' },
+    { method: 'POST', path: '/taxpayers/registrations/bulk', scope: 'registrations.write' },
+    { method: 'POST', path: '/paye/registrations', scope: 'registrations.write' },
+    { method: 'POST', path: '/paye/registrations/bulk', scope: 'registrations.write' },
+    // Our own registration requests and their decisions. The documentation does not say which scope these need;
+    // registrations.write is assumed (they are the requests that scope creates).
+    { method: 'GET', path: '/registrations', scope: 'registrations.write' },
+    { method: 'GET', path: '/registrations/{registrationId}', scope: 'registrations.write' },
+    // Record counts per dataset, to prove a sync complete. Only datasets the token can read are reported, so all three
+    // read scopes are asked for and whichever are held are used.
+    { method: 'GET', path: '/sync/manifest', scope: 'taxpayers.read returns.read payments.read' },
+    // Service health. No token needed.
+    { method: 'GET', path: '/health', scope: null },
   ];
 
   /** A published path matches exactly, except that {name} stands for one non-empty path segment. */
@@ -317,17 +444,21 @@ export class TaxAppClient {
     if (res.status < 200 || res.status >= 300 || !data?.access_token) {
       throw new ServiceUnavailableException(`The State Tax System refused the sign-in (HTTP ${res.status}${data?.error ? `: ${data.error}` : ''}${reason}). Nothing was registered.`);
     }
-    // scopes the client does not hold are left out of the answer, so check the one asked for was granted
-    if (typeof data.scope === 'string' && !data.scope.split(/\s+/).includes(scope)) {
-      throw new ServiceUnavailableException(`The State Tax System did not grant the permission "${scope}" to FINDATA. Nothing was registered.`);
+    // scopes the client does not hold are left out of the answer, so check at least one asked for was granted
+    if (typeof data.scope === 'string') {
+      const granted = data.scope.split(/\s+/);
+      if (!scope.split(' ').some((s) => granted.includes(s))) {
+        throw new ServiceUnavailableException(`The State Tax System did not grant the permission "${scope}" to FINDATA. Nothing was registered.`);
+      }
     }
     const seconds = Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600;
     this.tokens.set(scope, { token: String(data.access_token), expiresAt: Date.now() + seconds * 1000 });
     return String(data.access_token);
   }
 
-  private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any; retryAfter?: number }> {
-    this.assertConfigured();
+  private async call(
+    method: 'GET' | 'POST', path: string, body?: unknown, headers: Record<string, string> = {},
+  ): Promise<{ status: number; data: any; retryAfter?: number }> {
     const entry = this.specifiedEntry(method, path);
     if (!entry) {
       throw new ServiceUnavailableException(
@@ -335,26 +466,29 @@ export class TaxAppClient {
       );
     }
     const scope = entry.scope;
+    if (scope === null) {
+      if (!this.baseUrl) throw new ServiceUnavailableException('The State Tax System address (TAX_APP_BASE_URL) is not set.');
+    } else {
+      this.assertConfigured();
+    }
     // one retry, only if a token that looked valid is turned down (it may have been revoked or rotated)
     for (let attempt = 0; attempt < 2; attempt++) {
-      const auth: Record<string, string> = this.usesOAuth
-        ? { Authorization: `Bearer ${await this.bearer(scope, attempt > 0)}` }
-        : { 'x-api-key': this.apiKey };
+      const auth: Record<string, string> = scope === null
+        ? {}
+        : this.usesOAuth
+          ? { Authorization: `Bearer ${await this.bearer(scope, attempt > 0)}` }
+          : { 'x-api-key': this.apiKey };
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), TaxAppClient.TIMEOUT_MS);
       try {
         const res = await fetch(`${this.baseUrl}${path}`, {
           method,
-          headers: {
-            'Content-Type': 'application/json',
-            ...auth,
-            ...(method === 'POST' ? { 'Idempotency-Key': randomUUID() } : {}),
-          },
+          headers: { 'Content-Type': 'application/json', ...auth, ...headers },
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: ctrl.signal,
         });
         const data: any = await res.json().catch(() => ({}));
-        if (res.status === 401 && this.usesOAuth && attempt === 0) { this.tokens.delete(scope); continue; }
+        if (res.status === 401 && scope !== null && this.usesOAuth && attempt === 0) { this.tokens.delete(scope); continue; }
         const retryAfter = Number((res as any).headers?.get?.('retry-after'));
         return { status: res.status, data, ...(retryAfter > 0 ? { retryAfter } : {}) };
       } catch (e: any) {
@@ -375,8 +509,10 @@ export class TaxAppClient {
     if (r.status === 403 && code === 'INSUFFICIENT_SCOPE') return new ServiceUnavailableException(`${what}: the State Tax System has not given FINDATA that permission.${id}`);
     if (r.status === 429) return new ServiceUnavailableException(`${what}: the State Tax System is limiting requests; try again ${r.retryAfter ? `in ${r.retryAfter} seconds` : 'shortly'}.`);
     if (r.status === 413) return new ServiceUnavailableException(`${what}: the batch is larger than the State Tax System accepts (500).`);
-    if (r.status === 422) return new ServiceUnavailableException(`${what}: the State Tax System did not accept the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${id}`);
-    if (r.status === 400) return new ServiceUnavailableException(`${what}: the State Tax System rejected the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${id}`);
+    const fields = r.data?.error?.details && typeof r.data.error.details === 'object' && Object.keys(r.data.error.details).length
+      ? ` Fields: ${Object.keys(r.data.error.details).join(', ')}.` : '';
+    if (r.status === 422) return new ServiceUnavailableException(`${what}: the State Tax System did not accept the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${fields}${id}`);
+    if (r.status === 400) return new ServiceUnavailableException(`${what}: the State Tax System rejected the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${fields}${id}`);
     return new ServiceUnavailableException(`${what} (HTTP ${r.status}${code ? `, ${code}` : ''}).${id}`);
   }
 
@@ -552,35 +688,78 @@ export class TaxAppClient {
     throw this.failure('The State Tax System lookup failed', r);
   }
 
-  /** Register an individual / business name for personal income tax. */
-  async registerTaxpayer(input: TaxAppRegisterTaxpayerInput): Promise<TaxAppRegisterTaxpayerResult> {
-    const { status, data } = await this.call('POST', '/taxpayers/registrations', {
-      ...input, taxType: 'PIT', sourceSystem: 'FINDATA',
+  /** The documented body for one individual or business-name registration. A field FINDATA does not hold is left out. */
+  private taxpayerBody(input: TaxAppRegisterTaxpayerInput): Record<string, unknown> {
+    const individual = input.registrationType === 'INDIVIDUAL';
+    return prune({
+      type: input.registrationType,
+      sourceSystem: 'FINDATA',
+      sourceReference: input.sourceCaseId,
+      ...(individual
+        ? { firstName: input.firstName, middleName: input.middleName, lastName: input.lastName, dateOfBirth: input.dateOfBirth, gender: input.gender, nin: input.nin, occupation: input.occupation }
+        : {
+            businessName: input.businessName, legalForm: input.legalForm, cacNumber: input.rcNumber, natureOfBusiness: input.businessType,
+            proprietors: (input.proprietors ?? []).map((p) => prune({ firstName: p.firstName, middleName: p.middleName, lastName: p.lastName, nin: p.nin })),
+          }),
+      phone: input.phone, email: input.email, address: input.address, city: input.city, lgaCode: input.lgaCode,
+      state: input.stateOfResidence, sector: input.sector,
     });
-    // 409 = already registered: the tax system returns the existing record so we link, not duplicate.
-    if (status === 409 && data?.tin) {
-      return { status: 'REGISTERED', tin: String(data.tin), taxpayerId: data.taxpayerId, alreadyRegistered: true };
-    }
-    if (status < 200 || status >= 300) {
-      throw new ServiceUnavailableException(`The State Tax System refused the registration (HTTP ${status}${data?.error?.message ? `: ${data.error.message}` : ''}).`);
-    }
-    if (data?.status === 'PENDING_APPROVAL') return { status: 'PENDING_APPROVAL', taxpayerId: data.taxpayerId };
-    if (!data?.tin) throw new ServiceUnavailableException('The State Tax System did not return a TIN.');
-    return { status: 'REGISTERED', tin: String(data.tin), taxpayerId: data.taxpayerId, registeredAt: data.registeredAt };
   }
 
-  /** Register a limited liability company as a PAYE employer (staff PAYE). */
-  async registerPaye(input: TaxAppRegisterPayeInput): Promise<TaxAppRegisterPayeResult> {
-    const { status, data } = await this.call('POST', '/paye/registrations', {
+  /** The documented body for one company PAYE registration. */
+  private payeBody(input: TaxAppRegisterPayeInput): Record<string, unknown> {
+    return prune({
+      sourceSystem: 'FINDATA', sourceReference: input.sourceCaseId,
       businessName: input.businessName, rcNumber: input.rcNumber, tin: input.tin,
-      sourceSystem: 'FINDATA', sourceCaseId: input.sourceCaseId,
+      address: input.address, lgaCode: input.lgaCode, estimatedEmployees: input.estimatedEmployees,
+      phone: input.phone, email: input.email, city: input.city, state: input.state, sector: input.sector, natureOfBusiness: input.natureOfBusiness,
     });
-    if (status < 200 || status >= 300) {
-      throw new ServiceUnavailableException(`The State Tax System refused the PAYE registration (HTTP ${status}${data?.error?.message ? `: ${data.error.message}` : ''}).`);
+  }
+
+  /** The answer to a single registration: 202 PENDING_APPROVAL, or 200 ALREADY_REGISTERED / ALREADY_REQUESTED. */
+  private readRegistrationAnswer(r: { status: number; data: any; retryAfter?: number }, what: string): { done: boolean; reg: any } {
+    if (r.status !== 200 && r.status !== 202) throw this.failure(`The State Tax System refused the ${what}`, r);
+    const result = String(r.data?.result ?? '');
+    const reg = r.data?.registration;
+    if (!reg?.registrationId) throw new ServiceUnavailableException(`The State Tax System returned an unreadable ${what} answer.`);
+    if (result === 'PENDING_APPROVAL' || result === 'ALREADY_REQUESTED') return { done: false, reg };
+    if (result === 'ALREADY_REGISTERED') return { done: true, reg };
+    throw new ServiceUnavailableException(`The State Tax System returned an unreadable ${what} answer.`);
+  }
+
+  /**
+   * Ask the State Tax System to register an individual or business name (personal income tax). It is always a request
+   * for a KIRS officer's approval: the answer has no TIN, only a registration id to ask about later. If the person is
+   * already registered the existing TIN comes back and is returned as such.
+   */
+  async registerTaxpayer(input: TaxAppRegisterTaxpayerInput): Promise<TaxAppRegisterTaxpayerResult> {
+    const missing = missingTaxpayerFields(input);
+    if (missing.length) throw new BadRequestException(incomplete(input.registrationType === 'INDIVIDUAL' ? 'person' : 'business name', missing));
+    const r = await this.call('POST', '/taxpayers/registrations', this.taxpayerBody(input), { 'Idempotency-Key': idempotencyKeyFor('pit', input.sourceCaseId) });
+    const a = this.readRegistrationAnswer(r, 'registration');
+    if (a.done) {
+      if (!a.reg.tin) throw new ServiceUnavailableException('The State Tax System says this person is already registered but gave no TIN; nothing was linked.');
+      return { status: 'REGISTERED', alreadyRegistered: true, tin: String(a.reg.tin), taxpayerId: a.reg.taxpayerId, registrationId: a.reg.registrationId };
     }
-    const payeRegNumber = data?.payeRegNumber ?? data?.payeNumber;
-    if (!payeRegNumber) throw new ServiceUnavailableException('The State Tax System did not return a PAYE number.');
-    return { payeRegNumber: String(payeRegNumber), employerId: data?.employerId };
+    return { status: 'PENDING_APPROVAL', registrationId: a.reg.registrationId, taxpayerId: a.reg.taxpayerId };
+  }
+
+  /**
+   * Ask the State Tax System to register a limited company for staff PAYE. eeziTax has no separate PAYE number: an
+   * employer files under its TIN, so the "PAYE number" of an already-registered company is its TIN. A new request waits
+   * for an officer's approval, which also creates the company's taxpayer record if it has none.
+   */
+  async registerPaye(input: TaxAppRegisterPayeInput): Promise<TaxAppRegisterPayeResult> {
+    const missing = missingPayeFields(input);
+    if (missing.length) throw new BadRequestException(incomplete('company for PAYE', missing));
+    const r = await this.call('POST', '/paye/registrations', this.payeBody(input), { 'Idempotency-Key': idempotencyKeyFor('paye', input.sourceCaseId) });
+    const a = this.readRegistrationAnswer(r, 'PAYE registration');
+    if (a.done) {
+      const number = a.reg.payeNumber ?? a.reg.tin;
+      if (!number) throw new ServiceUnavailableException('The State Tax System says this company is already registered but gave no number; nothing was recorded.');
+      return { status: 'REGISTERED', payeRegNumber: String(number), employerId: a.reg.employerId ?? undefined, registrationId: a.reg.registrationId };
+    }
+    return { status: 'PENDING_APPROVAL', registrationId: a.reg.registrationId };
   }
 
   // ── Bulk calls (up to BULK_MAX items per request) ──────────────────────────
@@ -602,7 +781,6 @@ export class TaxAppClient {
     const results = await this.bulk('/identity/resolve/bulk', body, 'data');
     for (const r of results) {
       if (r?.error) continue;                 // a bad item: unanswered, never "not found"
-
       if (!r?.ref) continue;
       if (r.matched === true && r.tin) out.set(String(r.ref), { ref: String(r.ref), found: true, tin: String(r.tin), taxpayerId: r.taxpayerId });
       else if (r.matched === false) out.set(String(r.ref), { ref: String(r.ref), found: false });
@@ -610,32 +788,115 @@ export class TaxAppClient {
     return out;
   }
 
-  /** Register a batch for personal income tax. Answers are matched back by `sourceCaseId`. */
+  /** Read one item of a bulk registration answer: { sourceReference, httpStatus, result, registration, error }. */
+  private bulkItem(r: any): { ref: string; error?: string; done?: boolean; reg?: any } | null {
+    const ref = String(r?.sourceReference ?? '');
+    if (!ref) return null;
+    const http = Number(r.httpStatus);
+    if (r.error || (http && http >= 400)) return { ref, error: String(r?.error?.message ?? r?.error?.code ?? `HTTP ${http}`) };
+    const result = String(r.result ?? '');
+    const reg = r.registration;
+    if (!reg?.registrationId) return { ref, error: 'unreadable answer' };
+    if (result === 'ALREADY_REGISTERED') return { ref, done: true, reg };
+    if (result === 'PENDING_APPROVAL' || result === 'ALREADY_REQUESTED') return { ref, done: false, reg };
+    return { ref, error: 'unreadable answer' };
+  }
+
+  /** Request registration for a batch (personal income tax). Answers are matched back by `sourceReference` (our case id). */
   async registerTaxpayersBulk(items: TaxAppRegisterTaxpayerInput[]): Promise<Map<string, TaxAppBulkRegisterResult>> {
     const out = new Map<string, TaxAppBulkRegisterResult>();
-    const results = await this.bulk('/taxpayers/registrations/bulk', items.map((i) => ({ ...i, taxType: 'PIT', sourceSystem: 'FINDATA' })));
-    for (const r of results) {
-      const ref = String(r?.sourceCaseId ?? r?.ref ?? '');
-      if (!ref) continue;
-      const st = String(r.status ?? '').toUpperCase();
-      if ((st === 'REGISTERED' || st === 'ALREADY_REGISTERED') && r.tin) out.set(ref, { ref, status: st as any, tin: String(r.tin), taxpayerId: r.taxpayerId });
-      else if (st === 'PENDING_APPROVAL') out.set(ref, { ref, status: 'PENDING_APPROVAL', taxpayerId: r.taxpayerId });
-      else out.set(ref, { ref, status: 'ERROR', error: r?.error?.message ?? r?.error ?? 'not registered' });
+    const ready: TaxAppRegisterTaxpayerInput[] = [];
+    for (const i of items) {
+      const missing = missingTaxpayerFields(i);
+      if (missing.length) out.set(i.sourceCaseId, { ref: i.sourceCaseId, status: 'ERROR', error: `not sent, the tax system requires: ${missing.join(', ')}` });
+      else ready.push(i);
+    }
+    if (!ready.length) return out;
+    const body = ready.map((i) => ({ ...this.taxpayerBody(i), idempotencyKey: idempotencyKeyFor('pit', i.sourceCaseId) }));
+    for (const r of await this.bulk('/taxpayers/registrations/bulk', body, 'data')) {
+      const x = this.bulkItem(r);
+      if (!x) continue;
+      if (x.error) out.set(x.ref, { ref: x.ref, status: 'ERROR', error: x.error });
+      else if (x.done && x.reg.tin) out.set(x.ref, { ref: x.ref, status: 'ALREADY_REGISTERED', tin: String(x.reg.tin), taxpayerId: x.reg.taxpayerId, registrationId: x.reg.registrationId });
+      else if (x.done) out.set(x.ref, { ref: x.ref, status: 'ERROR', error: 'already registered, but no TIN was given' });
+      else out.set(x.ref, { ref: x.ref, status: 'PENDING_APPROVAL', taxpayerId: x.reg.taxpayerId, registrationId: x.reg.registrationId });
     }
     return out;
   }
 
-  /** Register a batch of companies as PAYE employers. */
+  /** Request PAYE registration for a batch of limited companies. */
   async registerPayeBulk(items: TaxAppRegisterPayeInput[]): Promise<Map<string, TaxAppBulkPayeResult>> {
     const out = new Map<string, TaxAppBulkPayeResult>();
-    const results = await this.bulk('/paye/registrations/bulk', items.map((i) => ({ ...i, sourceSystem: 'FINDATA' })));
-    for (const r of results) {
-      const ref = String(r?.sourceCaseId ?? r?.ref ?? '');
-      if (!ref) continue;
-      const num = r.payeRegNumber ?? r.payeNumber;
-      if (num) out.set(ref, { ref, ok: true, payeRegNumber: String(num), employerId: r.employerId });
-      else out.set(ref, { ref, ok: false, error: r?.error?.message ?? r?.error ?? 'not registered' });
+    const ready: TaxAppRegisterPayeInput[] = [];
+    for (const i of items) {
+      const missing = missingPayeFields(i);
+      if (missing.length) out.set(i.sourceCaseId, { ref: i.sourceCaseId, status: 'ERROR', ok: false, error: `not sent, the tax system requires: ${missing.join(', ')}` });
+      else ready.push(i);
+    }
+    if (!ready.length) return out;
+    const body = ready.map((i) => ({ ...this.payeBody(i), idempotencyKey: idempotencyKeyFor('paye', i.sourceCaseId) }));
+    for (const r of await this.bulk('/paye/registrations/bulk', body, 'data')) {
+      const x = this.bulkItem(r);
+      if (!x) continue;
+      if (x.error) { out.set(x.ref, { ref: x.ref, status: 'ERROR', ok: false, error: x.error }); continue; }
+      if (x.done) {
+        const number = x.reg.payeNumber ?? x.reg.tin;
+        if (number) out.set(x.ref, { ref: x.ref, status: 'REGISTERED', ok: true, payeRegNumber: String(number), employerId: x.reg.employerId ?? undefined, registrationId: x.reg.registrationId });
+        else out.set(x.ref, { ref: x.ref, status: 'ERROR', ok: false, error: 'already registered, but no number was given' });
+      } else out.set(x.ref, { ref: x.ref, status: 'PENDING_APPROVAL', ok: false, registrationId: x.reg.registrationId });
     }
     return out;
+  }
+
+  /** The decision on one registration request (GET /registrations/{registrationId}). 404 ("no such record") gives null. */
+  async getRegistration(registrationId: string): Promise<TaxAppRegistration | null> {
+    const id = String(registrationId ?? '').trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw new ServiceUnavailableException('A registration id is a UUID.');
+    const r = await this.call('GET', `/registrations/${id}`);
+    if (r.status === 404) return null;
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the registration status request', r);
+    if (!r.data?.data?.registrationId) throw new ServiceUnavailableException('The State Tax System returned an unreadable registration.');
+    return r.data.data as TaxAppRegistration;
+  }
+
+  /** One page of our registration requests, by updatedAt (poll for decisions). Only the documented filters are sent. */
+  async listRegistrations(q: TaxAppRegistrationQuery = {}): Promise<TaxAppRegistrationPage> {
+    const statuses = ['PENDING_APPROVAL', 'REGISTERED', 'REJECTED', 'DUPLICATE'];
+    if (q.status !== undefined && !statuses.includes(q.status)) throw new ServiceUnavailableException(`status must be one of ${statuses.join(', ')}.`);
+    if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit >= 1)) throw new ServiceUnavailableException('limit must be a whole number of 1 or more.');
+    if (q.updatedSince !== undefined && Number.isNaN(Date.parse(q.updatedSince))) throw new ServiceUnavailableException('updatedSince must be an ISO-8601 timestamp.');
+    return this.getPage<TaxAppRegistration>('/registrations', q as Record<string, unknown>, 'registrations list');
+  }
+
+  /** Every page of registration requests, following meta.nextCursor unchanged until hasMore is false. */
+  async *eachRegistrationPage(q: Omit<TaxAppRegistrationQuery, 'cursor'> = {}, maxPages = 100_000): AsyncGenerator<TaxAppRegistrationPage> {
+    let cursor: string | undefined;
+    for (let n = 0; n < maxPages; n++) {
+      const page = await this.listRegistrations({ ...q, ...(cursor ? { cursor } : {}) });
+      yield page;
+      if (!page.meta.hasMore) return;
+      if (!page.meta.nextCursor || page.meta.nextCursor === cursor) {
+        throw new ServiceUnavailableException('The State Tax System says there are more registrations but gave no new cursor; stopped.');
+      }
+      cursor = page.meta.nextCursor;
+    }
+    throw new ServiceUnavailableException('Stopped: too many pages of registrations in one run.');
+  }
+
+  /** Record counts per dataset (GET /sync/manifest): pull with updatedUntil=<asOf> and compare the count with `records`. */
+  async getSyncManifest(): Promise<TaxAppSyncManifest> {
+    const r = await this.call('GET', '/sync/manifest');
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the sync manifest request', r);
+    if (typeof r.data?.asOf !== 'string') throw new ServiceUnavailableException('The State Tax System returned an unreadable sync manifest.');
+    return r.data as TaxAppSyncManifest;
+  }
+
+  /** Service health (GET /health). Needs no token, and not even a client id. 503 means its database is unreachable. */
+  async health(): Promise<TaxAppHealth> {
+    const r = await this.call('GET', '/health');
+    if (r.status === 503) throw new ServiceUnavailableException('The State Tax System says its database is unreachable.');
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System health check failed', r);
+    if (typeof r.data?.status !== 'string') throw new ServiceUnavailableException('The State Tax System returned an unreadable health answer.');
+    return r.data as TaxAppHealth;
   }
 }

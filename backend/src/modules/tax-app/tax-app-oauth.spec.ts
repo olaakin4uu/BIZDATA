@@ -11,6 +11,11 @@ describe('TaxAppClient — OAuth client credentials', () => {
   let client: TaxAppClient;
   const reply = (status: number, body: any) => ({ status, ok: status < 300, json: async () => body });
   const token = (value = 'tok-1', expires = 3600) => reply(200, { access_token: value, token_type: 'Bearer', expires_in: expires });
+  // an individual with everything the tax system requires
+  const complete = {
+    registrationType: 'INDIVIDUAL' as const, firstName: 'Amina', lastName: 'Yusuf', dateOfBirth: '1988-04-12',
+    nin: '12345678901', phone: '08031234567', address: '12 Zoo Road', lgaCode: 21, sourceCaseId: 'c1',
+  };
   const callsTo = (suffix: string) => fetchMock.mock.calls.filter((c) => String(c[0]).endsWith(suffix));
 
   beforeEach(() => {
@@ -53,9 +58,9 @@ describe('TaxAppClient — OAuth client credentials', () => {
   it('asks for the registration scope only when registering', async () => {
     fetchMock
       .mockResolvedValueOnce(token('tok-write'))
-      .mockResolvedValueOnce(reply(201, { status: 'REGISTERED', tin: '01234567-0001', taxpayerId: 'TP-1' }));
-    const r = await client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' });
-    expect(r.tin).toBe('01234567-0001');
+      .mockResolvedValueOnce(reply(202, { result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'PENDING_APPROVAL' } }));
+    const r = await client.registerTaxpayer(complete);
+    expect(r.status).toBe('PENDING_APPROVAL');
     expect(new URLSearchParams(callsTo('/oauth/token')[0][1].body).get('scope')).toBe('registrations.write');
     expect(callsTo('/taxpayers/registrations')[0][1].headers.Authorization).toBe('Bearer tok-write');
   });
@@ -90,7 +95,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
 
   it('names the missing permission when the scope is not held', async () => {
     fetchMock.mockResolvedValue(reply(400, { error: 'invalid_scope', error_description: 'none of the requested scopes is held' }));
-    await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
+    await expect(client.registerTaxpayer(complete))
       .rejects.toThrow(/permission "registrations.write"/);
     expect(callsTo('/taxpayers/registrations')).toHaveLength(0);
   });
@@ -108,7 +113,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
 
   it('a refused sign-in stops everything: it throws and never calls the registration endpoint', async () => {
     fetchMock.mockResolvedValue(reply(401, { error: 'invalid_client' }));
-    await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
+    await expect(client.registerTaxpayer(complete))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(callsTo('/taxpayers/registrations')).toHaveLength(0);
   });
@@ -120,7 +125,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
 
   it('calls only what the tax system has published: an unlisted path is refused before anything is sent', async () => {
     TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/identity/resolve', scope: 'taxpayers.read' }];
-    await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
+    await expect(client.registerTaxpayer(complete))
       .rejects.toThrow(/not in the State Tax System's published specification/);
     expect(fetchMock).not.toHaveBeenCalled();           // no sign-in either: nothing leaves FINDATA
     forgetSpecifiedEndpoints();

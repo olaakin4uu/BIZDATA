@@ -13,7 +13,8 @@ describe('TaxNetHandoverService', () => {
   const tp = (id: string, extra: any = {}) => ({
     id, type: 'INDIVIDUAL', tinIndex: null, tinEnc: null, ninEnc: `enc:NIN${id}`, cacRcNumber: null,
     firstName: 'A', middleName: null, lastName: id, dateOfBirth: new Date('1990-01-02'), businessName: null,
-    phone: null, email: null, address: null, stateOfResidence: 'Kano', sector: null, businessType: null,
+    phone: '08031234567', email: null, address: '12 Zoo Road', stateOfResidence: 'Kano', sector: null, businessType: 'Retail',
+    lgaCode: 21, estimatedEmployees: 40, legalForm: 'SOLE_PROPRIETOR', proprietors: [{ firstName: 'A', lastName: 'B', nin: '12345678901' }],
     isLimitedLiability: false, payeStatus: 'UNKNOWN', ...extra,
   });
 
@@ -114,12 +115,16 @@ describe('TaxNetHandoverService', () => {
   it('push: links those already registered and registers only those the tax system does not have', async () => {
     fetchMock
       .mockResolvedValueOnce(reply(200, { data: [{ ref: 'p1', matched: true, tin: '01234567-0001' }, { ref: 'p2', matched: false }], meta: { count: 2 } }))
-      .mockResolvedValueOnce(reply(200, { results: [{ sourceCaseId: 'p2', status: 'REGISTERED', tin: '07654321-0001' }] }));
+      .mockResolvedValueOnce(reply(200, { data: [{ sourceReference: 'p2', httpStatus: 202, result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'PENDING_APPROVAL' } }], meta: { count: 1 } }));
     const r = await svc.push('s1', { kind: 'pit' });
-    expect(r.pit).toMatchObject({ candidates: 2, linked: 1, registered: 1, pending: 0, failed: 0 });
+    // a new request is never answered with a TIN: an officer has to approve it first, so it is pending, not registered
+    expect(r.pit).toMatchObject({ candidates: 2, linked: 1, registered: 0, pending: 1, failed: 0 });
     const regBody = JSON.parse(fetchMock.mock.calls[1][1].body);
     expect(fetchMock.mock.calls[1][0]).toContain('/taxpayers/registrations/bulk');
-    expect(regBody.items).toHaveLength(1); expect(regBody.items[0]).toMatchObject({ sourceCaseId: 'p2', nin: 'NINp2', taxType: 'PIT', sourceSystem: 'FINDATA' });
+    expect(regBody.items).toHaveLength(1);
+    expect(regBody.items[0]).toMatchObject({ sourceReference: 'p2', nin: 'NINp2', type: 'INDIVIDUAL', sourceSystem: 'FINDATA' });
+    expect(regBody.items[0].idempotencyKey).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(regBody.items[0].taxType).toBeUndefined();
   });
 
   it('push: a person with no answer from the lookup is NOT registered', async () => {
@@ -134,8 +139,10 @@ describe('TaxNetHandoverService', () => {
     (svc as any).idsFor.mockImplementation(async (w: any) => (String(w).includes('INDIVIDUAL') ? ['p1', 'p2', 'p4'] : []));
     fetchMock
       .mockResolvedValueOnce(reply(200, { data: ['p1', 'p2', 'p4'].map((ref) => ({ ref, matched: false })), meta: { count: 3 } }))
-      .mockResolvedValueOnce(reply(200, { results: [
-        { sourceCaseId: 'p1', status: 'PENDING_APPROVAL' }, { sourceCaseId: 'p2', status: 'ERROR', error: 'bad NIN' }, { sourceCaseId: 'p4', status: 'ALREADY_REGISTERED', tin: '05555555-0001' }] }));
+      .mockResolvedValueOnce(reply(200, { data: [
+        { sourceReference: 'p1', httpStatus: 202, result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'PENDING_APPROVAL' } },
+        { sourceReference: 'p2', httpStatus: 422, error: { code: 'INVALID_ITEM', message: 'bad NIN' } },
+        { sourceReference: 'p4', httpStatus: 200, result: 'ALREADY_REGISTERED', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'REGISTERED', tin: '05555555-0001' } }], meta: { count: 3 } }));
     const r = await svc.push('s1', { kind: 'pit' });
     expect(r.pit).toMatchObject({ pending: 1, failed: 1, linked: 1, registered: 0 });
     expect(update).toHaveBeenCalledTimes(1);
@@ -150,10 +157,18 @@ describe('TaxNetHandoverService', () => {
   });
 
   it('push: registers companies for PAYE and stores the number the tax system returns', async () => {
-    fetchMock.mockResolvedValueOnce(reply(200, { results: [{ sourceCaseId: 'c1', payeRegNumber: 'PAYE-KN-0412', employerId: 'EMP-1' }] }));
+    // a company already registered: its "PAYE number" is its TIN (eeziTax has no separate PAYE number)
+    fetchMock.mockResolvedValueOnce(reply(200, { data: [{ sourceReference: 'c1', httpStatus: 200, result: 'ALREADY_REGISTERED', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'REGISTERED', tin: '2403100000055', payeNumber: '2403100000055', employerId: 'EMP-1' } }], meta: { count: 1 } }));
     const r = await svc.push('s1', { kind: 'paye' });
     expect(r.paye).toMatchObject({ registered: 1, failed: 0 });
-    expect(update.mock.calls[0][0].data).toMatchObject({ payeStatus: 'REGISTERED', payeRegNumber: 'PAYE-KN-0412' });
+    expect(update.mock.calls[0][0].data).toMatchObject({ payeStatus: 'REGISTERED', payeRegNumber: '2403100000055' });
+  });
+
+  it('push: a new company PAYE request waits for an officer: nothing is recorded as registered', async () => {
+    fetchMock.mockResolvedValueOnce(reply(200, { data: [{ sourceReference: 'c1', httpStatus: 202, result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'PENDING_APPROVAL' } }], meta: { count: 1 } }));
+    const r = await svc.push('s1', { kind: 'paye' });
+    expect(r.paye).toMatchObject({ registered: 0, pending: 1, failed: 0 });
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('push: refuses with no call when the tax system link is not configured', async () => {

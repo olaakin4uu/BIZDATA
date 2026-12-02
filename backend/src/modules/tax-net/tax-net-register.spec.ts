@@ -12,7 +12,7 @@ describe('TaxNetService.register — relies on the State Tax System', () => {
   const baseTp = {
     id: 'tp1', type: 'INDIVIDUAL', tinIndex: null, ninEnc: 'enc:12345678901', cacRcNumber: null,
     firstName: 'Amina', middleName: null, lastName: 'Yusuf', dateOfBirth: new Date('1988-04-02'),
-    businessName: null, phone: null, email: null, address: null, stateOfResidence: 'Kano',
+    businessName: null, phone: '08031234567', email: null, address: '12 Zoo Road', lgaCode: 21, stateOfResidence: 'Kano',
     sector: null, businessType: null, isLimitedLiability: false,
   };
   let update: jest.Mock; let audit: { log: jest.Mock }; let taxp: any; let svc: TaxNetService; let client: TaxAppClient;
@@ -45,23 +45,44 @@ describe('TaxNetService.register — relies on the State Tax System', () => {
     expect(update.mock.calls[0][0].data.tinIndex).toBe('idx:01234567-0001');
   });
 
-  it('registers through the tax system when it is not there, and stores the TIN it issues', async () => {
+  it('asks the tax system to register when it is not there, and stores no TIN: an officer must approve first', async () => {
     fetchMock
       .mockResolvedValueOnce(reply(200, { matched: false }))
-      .mockResolvedValueOnce(reply(201, { tin: '09999999-0001', taxpayerId: 'TP-2', status: 'REGISTERED', registeredAt: '2026-11-16' }));
+      .mockResolvedValueOnce(reply(202, { result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', type: 'INDIVIDUAL', status: 'PENDING_APPROVAL', sourceSystem: 'FINDATA', sourceReference: 'tp1' } }));
     const r = await svc.register('tp1', 's1');
-    expect(r.outcome).toBe('REGISTERED'); expect(r.tin).toBe('09999999-0001');
+    expect(r.outcome).toBe('PENDING_APPROVAL'); expect(r.tin).toBeNull();
+    expect(update).not.toHaveBeenCalled();
     const [url, init] = fetchMock.mock.calls[1];
     expect(url).toContain('/taxpayers/registrations');
     const sent = JSON.parse(init.body);
-    expect(sent).toMatchObject({ registrationType: 'INDIVIDUAL', taxType: 'PIT', sourceSystem: 'FINDATA', nin: '12345678901', dateOfBirth: '1988-04-02' });
-    expect(init.headers['Idempotency-Key']).toBeTruthy();
+    expect(sent).toMatchObject({ type: 'INDIVIDUAL', sourceSystem: 'FINDATA', sourceReference: 'tp1', nin: '12345678901', dateOfBirth: '1988-04-02', state: 'Kano' });
+    expect(sent.taxType).toBeUndefined(); expect(sent.registrationType).toBeUndefined();
+    expect(init.headers['Idempotency-Key']).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(audit.log).toHaveBeenCalled();
   });
 
-  it('writes nothing when the tax system holds the request for officer approval', async () => {
-    fetchMock.mockResolvedValueOnce(reply(200, { matched: false })).mockResolvedValueOnce(reply(202, { status: 'PENDING_APPROVAL', taxpayerId: 'TP-3' }));
+  it('links the existing TIN when the tax system answers ALREADY_REGISTERED', async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(200, { matched: false }))
+      .mockResolvedValueOnce(reply(200, { result: 'ALREADY_REGISTERED', code: 'DUPLICATE_TAXPAYER', registration: { registrationId: 'r', status: 'REGISTERED', tin: '09999999-0001', taxpayerId: 'TP-2' } }));
     const r = await svc.register('tp1', 's1');
-    expect(r.outcome).toBe('PENDING_APPROVAL'); expect(r.tin).toBeNull();
+    expect(r.outcome).toBe('LINKED'); expect(r.tin).toBe('09999999-0001');
+    expect(update.mock.calls[0][0].data.tinIndex).toBe('idx:09999999-0001');
+  });
+
+  it('writes nothing when the same request is already waiting for approval', async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(200, { matched: false }))
+      .mockResolvedValueOnce(reply(200, { result: 'ALREADY_REQUESTED', existingRegistrationId: 'r', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', type: 'INDIVIDUAL', status: 'PENDING_APPROVAL', sourceSystem: 'FINDATA', sourceReference: 'tp1' } }));
+    const r = await svc.register('tp1', 's1');
+    expect(r.outcome).toBe('PENDING_APPROVAL'); expect(update).not.toHaveBeenCalled();
+  });
+
+  it('names the fields the tax system rejects (422)', async () => {
+    fetchMock
+      .mockResolvedValueOnce(reply(200, { matched: false }))
+      .mockResolvedValueOnce(reply(422, { error: { code: 'VALIDATION_FAILED', message: 'Body not valid', details: { lgaCode: {}, gender: {} }, requestId: 'r-7' } }));
+    await expect(svc.register('tp1', 's1')).rejects.toThrow(/Fields: lgaCode, gender/);
     expect(update).not.toHaveBeenCalled();
   });
 

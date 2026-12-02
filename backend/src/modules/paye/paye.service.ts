@@ -134,7 +134,7 @@ export class PayeService {
   async registerForPaye(taxpayerId: string, staffId?: string) {
     const tp = await this.prisma.taxpayer.findUnique({
       where: { id: taxpayerId },
-      select: { id: true, type: true, businessName: true, cacRcNumber: true, tinEnc: true, payeStatus: true },
+      select: { id: true, type: true, businessName: true, cacRcNumber: true, tinEnc: true, payeStatus: true, address: true, phone: true, email: true, stateOfResidence: true, sector: true, businessType: true },
     });
     if (!tp) throw new NotFoundException('Taxpayer not found');
     if (tp.type !== 'CORPORATE') throw new BadRequestException('PAYE registration applies to corporate employers only.');
@@ -143,7 +143,22 @@ export class PayeService {
     const tin = tp.tinEnc ? this.crypto.decrypt(tp.tinEnc) : null;
     const result = await this.taxApp.registerPaye({
       businessName: tp.businessName, rcNumber: tp.cacRcNumber, tin, sourceCaseId: tp.id,
+      address: tp.address, phone: tp.phone, email: tp.email, state: tp.stateOfResidence, sector: tp.sector, natureOfBusiness: tp.businessType,
     });
+
+    // A new request waits for a KIRS officer's approval: there is no number yet, so nothing is recorded as registered.
+    if (result.status === 'PENDING_APPROVAL' || !result.payeRegNumber) {
+      await this.audit.log({
+        actorType: 'STAFF', actorId: staffId, staffId,
+        action: 'REGISTER_PAYE_REQUESTED',
+        entity: 'Taxpayer', entityId: tp.id,
+        afterJson: { outcome: 'PENDING_APPROVAL', registrationId: result.registrationId ?? null, source: 'TAX_SYSTEM' },
+      });
+      return {
+        id: tp.id, payeStatus: tp.payeStatus, payeRegNumber: null as string | null, payeSource: null as string | null,
+        pending: true as const, official: true, provider: 'TAX_APP' as const,
+      };
+    }
 
     const updated = await this.prisma.taxpayer.update({
       where: { id: tp.id },
@@ -163,7 +178,7 @@ export class PayeService {
       afterJson: { payeRegNumber: result.payeRegNumber, employerId: result.employerId ?? null, source: 'TAX_SYSTEM' },
     });
 
-    return { ...updated, official: true, provider: 'TAX_APP' as const };
+    return { ...updated, pending: false as const, official: true, provider: 'TAX_APP' as const };
   }
 
   // ─── Bulk / auto register the PAYE-gap corporates ───────────────────────────
@@ -198,12 +213,13 @@ export class PayeService {
     candidates = candidates.filter((c) => earning.has(c.id));
     if (opts.limit && opts.limit > 0) candidates = candidates.slice(0, opts.limit);
 
-    let registered = 0, failed = 0;
+    let registered = 0, pending = 0, failed = 0;
     let firstError: string | null = null;
     const assigned: { id: string; payeRegNumber: string }[] = [];
     for (const c of candidates) {
       try {
         const r = await this.registerForPaye(c.id, staffId); // audits each individually
+        if (r.pending) { pending += 1; continue; }     // waiting for a KIRS officer: no number yet
         assigned.push({ id: r.id, payeRegNumber: r.payeRegNumber! });
         registered += 1;
       } catch (e: any) {
@@ -218,9 +234,9 @@ export class PayeService {
       actorType: 'STAFF', actorId: staffId, staffId,
       action: 'AUTO_REGISTER_PAYE',
       entity: 'Taxpayer',
-      afterJson: { registered, failed, candidates: candidates.length, minInflow: opts.minInflow ?? null, provider: 'TAX_APP' },
+      afterJson: { registered, pending, failed, candidates: candidates.length, minInflow: opts.minInflow ?? null, provider: 'TAX_APP' },
     });
 
-    return { registered, failed, firstError, candidates: candidates.length, provider: 'TAX_APP', assigned };
+    return { registered, pending, failed, firstError, candidates: candidates.length, provider: 'TAX_APP', assigned };
   }
 }

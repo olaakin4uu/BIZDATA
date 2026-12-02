@@ -15,6 +15,10 @@ export function allowEveryKnownEndpoint(): void {
     { method: 'POST', path: '/taxpayers/registrations/bulk', scope: 'registrations.write' },
     { method: 'POST', path: '/paye/registrations', scope: 'registrations.write' },
     { method: 'POST', path: '/paye/registrations/bulk', scope: 'registrations.write' },
+    { method: 'GET', path: '/registrations', scope: 'registrations.write' },
+    { method: 'GET', path: '/registrations/{registrationId}', scope: 'registrations.write' },
+    { method: 'GET', path: '/sync/manifest', scope: 'taxpayers.read returns.read payments.read' },
+    { method: 'GET', path: '/health', scope: null },
   ];
 }
 

@@ -314,9 +314,10 @@ export class TaxNetHandoverService {
             if (!r || r.status === 'ERROR') tally.failed += 1;
             else if (r.status === 'PENDING_APPROVAL') tally.pending += 1;
             else {
-              const done = await this.linkTin(tp, r.tin!, staffId, r.status === 'REGISTERED' ? 'REGISTERED' : 'LINKED');
-              if (done !== 'ok') tally.failed += 1;
-              else if (r.status === 'REGISTERED') tally.registered += 1; else tally.linked += 1;
+              // the only other answer is ALREADY_REGISTERED, with the existing TIN: link it. A new request is never
+              // answered with a TIN, because a KIRS officer has to approve it first.
+              const done = await this.linkTin(tp, r.tin!, staffId, 'LINKED');
+              if (done !== 'ok') tally.failed += 1; else tally.linked += 1;
             }
           }
         }
@@ -336,9 +337,12 @@ export class TaxNetHandoverService {
       try {
         const res = await this.taxApp.registerPayeBulk(chunk.map((t) => ({
           businessName: t.businessName, rcNumber: t.cacRcNumber, tin: t.tinEnc ? this.crypto.decrypt(t.tinEnc) : null, sourceCaseId: t.id,
+          address: t.address, phone: t.phone, email: t.email, state: t.stateOfResidence, sector: t.sector, natureOfBusiness: t.businessType,
+          lgaCode: t.lgaCode, estimatedEmployees: t.estimatedEmployees, city: t.city,
         })));
         for (const t of chunk) {
           const r = res.get(t.id);
+          if (r?.status === 'PENDING_APPROVAL') { tally.pending += 1; continue; }   // waiting for a KIRS officer: no number yet
           if (!r?.ok || !r.payeRegNumber) { tally.failed += 1; continue; }
           await this.prisma.taxpayer.update({
             where: { id: t.id },
