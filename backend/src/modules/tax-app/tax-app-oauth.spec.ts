@@ -36,7 +36,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
   });
 
   it('signs in for the lookup scope, then sends the bearer token', async () => {
-    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(200, { matched: false }));
     expect(await client.lookup({ nin: '12345678901' })).toEqual({ found: false });
     const [url, init] = callsTo('/oauth/token')[0];
     expect(url).toBe('https://tax.example/api/partner/v1/oauth/token');
@@ -45,7 +45,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
     expect(form.get('scope')).toBe('taxpayers.read');
     expect(form.get('client_id')).toBe('findata');
     expect(form.get('client_secret')).toBe('s3cret');
-    const lookup = callsTo('/taxpayers/by-nin/12345678901')[0][1];
+    const lookup = callsTo('/identity/resolve?nin=12345678901')[0][1];
     expect(lookup.headers.Authorization).toBe('Bearer tok-1');
     expect(lookup.headers['x-api-key']).toBeUndefined();
   });
@@ -61,15 +61,15 @@ describe('TaxAppClient — OAuth client credentials', () => {
   });
 
   it('keeps a token for its hour: two calls, one sign-in', async () => {
-    fetchMock.mockResolvedValueOnce(token()).mockResolvedValue(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValue(reply(200, { matched: false }));
     await client.lookup({ nin: '12345678901' });
     await client.lookup({ rcNumber: 'RC1' });
     expect(callsTo('/oauth/token')).toHaveLength(1);
   });
 
   it('signs in again once the token is about to expire', async () => {
-    fetchMock.mockResolvedValueOnce(token('old', 30)).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }))
-      .mockResolvedValueOnce(token('new')).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+    fetchMock.mockResolvedValueOnce(token('old', 30)).mockResolvedValueOnce(reply(200, { matched: false }))
+      .mockResolvedValueOnce(token('new')).mockResolvedValueOnce(reply(200, { matched: false }));
     await client.lookup({ nin: '12345678901' });
     await client.lookup({ nin: '12345678901' });
     expect(callsTo('/oauth/token')).toHaveLength(2);
@@ -78,7 +78,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
 
   it('gets a new token and tries once more when a token is turned down', async () => {
     fetchMock.mockResolvedValueOnce(token('stale')).mockResolvedValueOnce(reply(401, {}))
-      .mockResolvedValueOnce(token('fresh')).mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+      .mockResolvedValueOnce(token('fresh')).mockResolvedValueOnce(reply(200, { matched: false }));
     expect(await client.lookup({ nin: '12345678901' })).toEqual({ found: false });
     expect(callsTo('/oauth/token')).toHaveLength(2);
   });
@@ -98,7 +98,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
   it('refuses to go on when the answer leaves the asked-for scope out', async () => {
     fetchMock.mockResolvedValue(reply(200, { access_token: 't', expires_in: 3600, scope: 'returns.read' }));
     await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/did not grant the permission "taxpayers.read"/);
-    expect(callsTo('/taxpayers/by-nin/12345678901')).toHaveLength(0);
+    expect(callsTo('/identity/resolve?nin=12345678901')).toHaveLength(0);
   });
 
   it('says to wait when sign-ins are rate limited', async () => {
@@ -119,7 +119,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
   });
 
   it('calls only what the tax system has published: an unlisted path is refused before anything is sent', async () => {
-    TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/taxpayers/by-nin/{nin}', scope: 'taxpayers.read' }];
+    TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/identity/resolve', scope: 'taxpayers.read' }];
     await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
       .rejects.toThrow(/not in the State Tax System's published specification/);
     expect(fetchMock).not.toHaveBeenCalled();           // no sign-in either: nothing leaves FINDATA
@@ -130,7 +130,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
 
   it('keeps working with a static API key when no client id is set', async () => {
     delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET; process.env.TAX_APP_API_KEY = 'key-1';
-    fetchMock.mockResolvedValueOnce(reply(404, { error: { code: 'NOT_FOUND', message: 'No such record' } }));
+    fetchMock.mockResolvedValueOnce(reply(200, { matched: false }));
     await client.lookup({ nin: '12345678901' });
     expect(callsTo('/oauth/token')).toHaveLength(0);
     expect(fetchMock.mock.calls[0][1].headers['x-api-key']).toBe('key-1');

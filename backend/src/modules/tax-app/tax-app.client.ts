@@ -60,7 +60,87 @@ export interface TaxAppTaxpayerQuery {
   lga?: number;
 }
 
-export interface TaxAppLookupQuery { nin?: string | null; rcNumber?: string | null }
+/**
+ * A filed return / assessment as the State Tax System documents it (GET /returns). Money is decimal TEXT, never a number.
+ * A deleted record may carry only id, tin, deleted, updatedAt and taxType.
+ */
+export interface TaxAppReturn {
+  id: string;
+  taxpayerId?: string | null; tin?: string | null; rcNumber?: string | null;
+  year?: number | null; period?: string | null;
+  taxType?: string | null; taxCode?: string | null;
+  grossIncome?: string | null; assessableIncome?: string | null; reliefsAndDeductions?: string | null;
+  chargeableIncome?: string | null; taxAssessed?: string | null;
+  currency?: string | null;
+  assessmentType?: string | null; assessmentSource?: string | null;
+  status?: string | null; paymentStatus?: string | null;
+  filedAt?: string | null; dueAt?: string | null; isLate?: boolean | null;
+  supersededById?: string | null;
+  deleted: boolean;
+  updatedAt: string;
+}
+export interface TaxAppReturnPage {
+  data: TaxAppReturn[];
+  meta: { count: number; nextCursor: string | null; hasMore: boolean; asOf?: string };
+}
+/** The filters the documentation lists for GET /returns, and no others. */
+export interface TaxAppReturnQuery {
+  /** Strictly greater than; ISO-8601. */
+  updatedSince?: string;
+  /** Inclusive upper bound. */
+  updatedUntil?: string;
+  /** The tax system's default is 100; its maximum is not published, so none is assumed. */
+  limit?: number;
+  /** meta.nextCursor from the previous page, unchanged. */
+  cursor?: string;
+  year?: number;
+  taxType?: 'PIT' | 'PAYE' | 'WHT' | 'CGT' | 'STAMP_DUTY' | 'LEVY' | 'OTHER';
+  tin?: string;
+  taxpayerId?: string;
+  rcNumber?: string;
+}
+
+/**
+ * A tax payment as the State Tax System documents it (GET /payments). `amountPaid` is decimal TEXT, never a number.
+ * A deleted record may carry only id, tin, deleted, updatedAt and taxType.
+ */
+export interface TaxAppPayment {
+  id: string;
+  taxpayerId?: string | null; tin?: string | null; rcNumber?: string | null;
+  taxType?: string | null; taxCode?: string | null;
+  year?: number | null; period?: string | null;
+  amountPaid?: string | null; currency?: string | null;
+  reference?: string | null; transactionReference?: string | null;
+  status?: 'PENDING' | 'CONFIRMED' | 'REVERSED' | 'REFUNDED' | string | null;
+  paidAt?: string | null; confirmedAt?: string | null;
+  assessmentId?: string | null; revenueHead?: string | null; paymentChannel?: string | null;
+  deleted: boolean;
+  updatedAt: string;
+}
+export interface TaxAppPaymentPage {
+  data: TaxAppPayment[];
+  meta: { count: number; nextCursor: string | null; hasMore: boolean; asOf?: string };
+}
+/** The filters the documentation lists for GET /payments, and no others. */
+export interface TaxAppPaymentQuery {
+  /** Strictly greater than; ISO-8601. */
+  updatedSince?: string;
+  /** Inclusive upper bound. */
+  updatedUntil?: string;
+  /** The tax system's default is 100; its maximum is not published, so none is assumed. */
+  limit?: number;
+  /** meta.nextCursor from the previous page, unchanged. */
+  cursor?: string;
+  taxType?: 'PIT' | 'PAYE' | 'WHT' | 'CGT' | 'STAMP_DUTY' | 'LEVY' | 'OTHER';
+  year?: number;
+  /** eeziTax itself records only PENDING and CONFIRMED. */
+  status?: 'PENDING' | 'CONFIRMED' | 'REVERSED' | 'REFUNDED';
+  tin?: string;
+  taxpayerId?: string;
+  rcNumber?: string;
+}
+
+export interface TaxAppLookupQuery { nin?: string | null; rcNumber?: string | null; tin?: string | null }
 export interface TaxAppLookupResult {
   found: boolean;
   tin?: string;
@@ -150,6 +230,16 @@ export class TaxAppClient {
     { method: 'GET', path: '/taxpayers/by-rc/{rcNumber}', scope: 'taxpayers.read' },
     // One individual by NIN.
     { method: 'GET', path: '/taxpayers/by-nin/{nin}', scope: 'taxpayers.read' },
+    // Filed returns and assessments, delta sync. One record per eeziTax assessment; MDA non-tax revenue is not included.
+    { method: 'GET', path: '/returns', scope: 'returns.read' },
+    // Tax payments, delta sync.
+    { method: 'GET', path: '/payments', scope: 'payments.read' },
+    // Is this person or business already registered? Give exactly one of nin, rcNumber or tin. An unknown identifier is
+    // 200 { matched: false }, never an error.
+    { method: 'GET', path: '/identity/resolve', scope: 'taxpayers.read' },
+    // Up to 500 at once: { items: [{ ref, nin | rcNumber }] } -> { data: [one result per item, in order], meta: { count } }.
+    // A bad item gets an error entry and the batch continues; more than 500 is 413.
+    { method: 'POST', path: '/identity/resolve/bulk', scope: 'taxpayers.read' },
   ];
 
   /** A published path matches exactly, except that {name} stands for one non-empty path segment. */
@@ -284,6 +374,8 @@ export class TaxAppClient {
     if (r.status === 403 && code === 'IP_NOT_ALLOWED') return new ServiceUnavailableException(`${what}: this server's IP address is not on the State Tax System's allow-list.${id}`);
     if (r.status === 403 && code === 'INSUFFICIENT_SCOPE') return new ServiceUnavailableException(`${what}: the State Tax System has not given FINDATA that permission.${id}`);
     if (r.status === 429) return new ServiceUnavailableException(`${what}: the State Tax System is limiting requests; try again ${r.retryAfter ? `in ${r.retryAfter} seconds` : 'shortly'}.`);
+    if (r.status === 413) return new ServiceUnavailableException(`${what}: the batch is larger than the State Tax System accepts (500).`);
+    if (r.status === 422) return new ServiceUnavailableException(`${what}: the State Tax System did not accept the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${id}`);
     if (r.status === 400) return new ServiceUnavailableException(`${what}: the State Tax System rejected the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${id}`);
     return new ServiceUnavailableException(`${what} (HTTP ${r.status}${code ? `, ${code}` : ''}).${id}`);
   }
@@ -302,18 +394,85 @@ export class TaxAppClient {
     for (const k of ['updatedSince', 'updatedUntil'] as const) {
       if (q[k] !== undefined && Number.isNaN(Date.parse(q[k] as string))) throw new ServiceUnavailableException(`${k} must be an ISO-8601 timestamp.`);
     }
+    return this.getPage<TaxAppTaxpayer>('/taxpayers', q as Record<string, unknown>, 'taxpayer list');
+  }
+
+  /** A delta-sync page: { data: [...], meta: { count, nextCursor, hasMore, asOf } }. Only the filters given are sent. */
+  private async getPage<T>(path: string, q: Record<string, unknown>, what: string): Promise<{ data: T[]; meta: { count: number; nextCursor: string | null; hasMore: boolean; asOf?: string } }> {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
-    const r = await this.call('GET', `/taxpayers${qs.toString() ? `?${qs.toString()}` : ''}`);
-    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the taxpayer list', r);
+    const r = await this.call('GET', `${path}${qs.toString() ? `?${qs.toString()}` : ''}`);
+    if (r.status < 200 || r.status >= 300) throw this.failure(`The State Tax System refused the ${what}`, r);
     const page = r.data;
     if (!Array.isArray(page?.data) || typeof page?.meta?.hasMore !== 'boolean') {
-      throw new ServiceUnavailableException('The State Tax System returned an unreadable taxpayer page.');
+      throw new ServiceUnavailableException(`The State Tax System returned an unreadable ${what} page.`);
     }
     return {
-      data: page.data as TaxAppTaxpayer[],
+      data: page.data as T[],
       meta: { count: Number(page.meta.count ?? page.data.length), nextCursor: page.meta.nextCursor ?? null, hasMore: page.meta.hasMore, asOf: page.meta.asOf },
     };
+  }
+
+  /**
+   * One page of filed returns and assessments (GET /returns, delta sync). Only the documented filters and values are
+   * sent; anything else is refused here. Money fields come back as decimal text and are passed on untouched.
+   */
+  async listReturns(q: TaxAppReturnQuery = {}): Promise<TaxAppReturnPage> {
+    const taxTypes = ['PIT', 'PAYE', 'WHT', 'CGT', 'STAMP_DUTY', 'LEVY', 'OTHER'];
+    if (q.taxType !== undefined && !taxTypes.includes(q.taxType)) throw new ServiceUnavailableException(`taxType must be one of ${taxTypes.join(', ')}.`);
+    if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit >= 1)) throw new ServiceUnavailableException('limit must be a whole number of 1 or more.');
+    if (q.year !== undefined && !Number.isInteger(q.year)) throw new ServiceUnavailableException('year must be a whole number, for example 2025.');
+    for (const k of ['updatedSince', 'updatedUntil'] as const) {
+      if (q[k] !== undefined && Number.isNaN(Date.parse(q[k] as string))) throw new ServiceUnavailableException(`${k} must be an ISO-8601 timestamp.`);
+    }
+    return this.getPage<TaxAppReturn>('/returns', q as Record<string, unknown>, 'returns list');
+  }
+
+  /**
+   * One page of tax payments (GET /payments, delta sync). Only the documented filters and values are sent; anything
+   * else is refused here. `amountPaid` comes back as decimal text and is passed on untouched.
+   */
+  async listPayments(q: TaxAppPaymentQuery = {}): Promise<TaxAppPaymentPage> {
+    const taxTypes = ['PIT', 'PAYE', 'WHT', 'CGT', 'STAMP_DUTY', 'LEVY', 'OTHER'];
+    const statuses = ['PENDING', 'CONFIRMED', 'REVERSED', 'REFUNDED'];
+    if (q.taxType !== undefined && !taxTypes.includes(q.taxType)) throw new ServiceUnavailableException(`taxType must be one of ${taxTypes.join(', ')}.`);
+    if (q.status !== undefined && !statuses.includes(q.status)) throw new ServiceUnavailableException(`status must be one of ${statuses.join(', ')}.`);
+    if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit >= 1)) throw new ServiceUnavailableException('limit must be a whole number of 1 or more.');
+    if (q.year !== undefined && !Number.isInteger(q.year)) throw new ServiceUnavailableException('year must be a whole number, for example 2025.');
+    for (const k of ['updatedSince', 'updatedUntil'] as const) {
+      if (q[k] !== undefined && Number.isNaN(Date.parse(q[k] as string))) throw new ServiceUnavailableException(`${k} must be an ISO-8601 timestamp.`);
+    }
+    return this.getPage<TaxAppPayment>('/payments', q as Record<string, unknown>, 'payments list');
+  }
+
+  /** Every page of payments, following meta.nextCursor unchanged until hasMore is false (stops if the cursor does not move). */
+  async *eachPaymentPage(q: Omit<TaxAppPaymentQuery, 'cursor'> = {}, maxPages = 100_000): AsyncGenerator<TaxAppPaymentPage> {
+    let cursor: string | undefined;
+    for (let n = 0; n < maxPages; n++) {
+      const page = await this.listPayments({ ...q, ...(cursor ? { cursor } : {}) });
+      yield page;
+      if (!page.meta.hasMore) return;
+      if (!page.meta.nextCursor || page.meta.nextCursor === cursor) {
+        throw new ServiceUnavailableException('The State Tax System says there are more payments but gave no new cursor; stopped.');
+      }
+      cursor = page.meta.nextCursor;
+    }
+    throw new ServiceUnavailableException('Stopped: too many pages of payments in one run.');
+  }
+
+  /** Every page of returns, following meta.nextCursor unchanged until hasMore is false (stops if the cursor does not move). */
+  async *eachReturnPage(q: Omit<TaxAppReturnQuery, 'cursor'> = {}, maxPages = 100_000): AsyncGenerator<TaxAppReturnPage> {
+    let cursor: string | undefined;
+    for (let n = 0; n < maxPages; n++) {
+      const page = await this.listReturns({ ...q, ...(cursor ? { cursor } : {}) });
+      yield page;
+      if (!page.meta.hasMore) return;
+      if (!page.meta.nextCursor || page.meta.nextCursor === cursor) {
+        throw new ServiceUnavailableException('The State Tax System says there are more returns but gave no new cursor; stopped.');
+      }
+      cursor = page.meta.nextCursor;
+    }
+    throw new ServiceUnavailableException('Stopped: too many pages of returns in one run.');
   }
 
   /**
@@ -373,20 +532,24 @@ export class TaxAppClient {
   }
 
   /**
-   * Is this person/business already in the tax system? Asked of the published by-NIN and by-RC calls. A 404 is a real
-   * "not found" (the caller may go on to register). A record that cannot safely be linked (deleted, merged into another,
-   * or without a TIN), an error or a timeout all throw, so none of them is ever mistaken for "not registered".
+   * Is this person/business already in the tax system? Asked of /identity/resolve with exactly one of NIN, RC number or
+   * TIN (the NIN wins when more are given). The tax system answers an unknown identifier with a clean { matched: false }:
+   * that is a real "not found". Anything else (an error, a timeout, an answer that cannot be read) throws, so a failed
+   * lookup is never mistaken for "not registered".
    */
   async lookup(q: TaxAppLookupQuery): Promise<TaxAppLookupResult> {
-    let tp: TaxAppTaxpayer | null;
-    if (q.nin) tp = await this.getTaxpayerByNin(q.nin);
-    else if (q.rcNumber) tp = await this.getTaxpayerByRcNumber(q.rcNumber);
-    else throw new ServiceUnavailableException('Nothing to look up: the taxpayer has no NIN or RC number.');
-    if (!tp) return { found: false };
-    if (tp.deleted === true) throw new ServiceUnavailableException('The State Tax System has this record marked deleted; it was not linked. Nothing was registered.');
-    if (tp.mergedIntoId) throw new ServiceUnavailableException(`The State Tax System has merged this record into another (${tp.mergedIntoId}); it was not linked. Nothing was registered.`);
-    if (!tp.tin) throw new ServiceUnavailableException('The State Tax System returned a record without a TIN; it was not linked. Nothing was registered.');
-    return { found: true, tin: String(tp.tin), taxpayerId: tp.id, status: tp.status };
+    const qs = new URLSearchParams();
+    if (q.nin) qs.set('nin', q.nin); else if (q.rcNumber) qs.set('rcNumber', q.rcNumber); else if (q.tin) qs.set('tin', q.tin);
+    if (![...qs.keys()].length) throw new ServiceUnavailableException('Nothing to look up: the taxpayer has no NIN, RC number or TIN.');
+    const r = await this.call('GET', `/identity/resolve?${qs.toString()}`);
+    if (r.status >= 200 && r.status < 300) {
+      if (r.data?.matched === false) return { found: false };
+      if (r.data?.matched === true && r.data?.tin) {
+        return { found: true, tin: String(r.data.tin), taxpayerId: r.data.taxpayerId, status: r.data.status };
+      }
+      throw new ServiceUnavailableException('The State Tax System returned an unreadable lookup answer.');
+    }
+    throw this.failure('The State Tax System lookup failed', r);
   }
 
   /** Register an individual / business name for personal income tax. */
@@ -423,20 +586,23 @@ export class TaxAppClient {
   // ── Bulk calls (up to BULK_MAX items per request) ──────────────────────────
   static readonly BULK_MAX = 500;
 
-  private async bulk(path: string, items: unknown[]): Promise<any[]> {
-    const { status, data } = await this.call('POST', path, { items });
-    if (status < 200 || status >= 300) {
-      throw new ServiceUnavailableException(`The State Tax System refused the batch (HTTP ${status}${data?.error?.message ? `: ${data.error.message}` : ''}). Nothing in it was applied.`);
-    }
-    if (!Array.isArray(data?.results)) throw new ServiceUnavailableException('The State Tax System returned an unreadable batch answer.');
-    return data.results;
+  private async bulk(path: string, items: unknown[], key: 'data' | 'results' = 'results'): Promise<any[]> {
+    if (items.length > TaxAppClient.BULK_MAX) throw new ServiceUnavailableException(`A batch is at most ${TaxAppClient.BULK_MAX} items; this one has ${items.length}.`);
+    const r = await this.call('POST', path, { items });
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the batch', r);
+    if (!Array.isArray(r.data?.[key])) throw new ServiceUnavailableException('The State Tax System returned an unreadable batch answer.');
+    return r.data[key];
   }
 
   /** Which of these are already in the tax system? Anything not answered is simply absent from the map (never "not found"). */
   async lookupBulk(items: TaxAppBulkLookupItem[]): Promise<Map<string, TaxAppBulkLookupResult>> {
     const out = new Map<string, TaxAppBulkLookupResult>();
-    const results = await this.bulk('/identity/resolve/bulk', items);
+    // exactly the documented item: a ref and one identifier (the NIN wins when both are held)
+    const body = items.map((i) => (i.nin ? { ref: i.ref, nin: i.nin } : { ref: i.ref, rcNumber: i.rcNumber }));
+    const results = await this.bulk('/identity/resolve/bulk', body, 'data');
     for (const r of results) {
+      if (r?.error) continue;                 // a bad item: unanswered, never "not found"
+
       if (!r?.ref) continue;
       if (r.matched === true && r.tin) out.set(String(r.ref), { ref: String(r.ref), found: true, tin: String(r.tin), taxpayerId: r.taxpayerId });
       else if (r.matched === false) out.set(String(r.ref), { ref: String(r.ref), found: false });

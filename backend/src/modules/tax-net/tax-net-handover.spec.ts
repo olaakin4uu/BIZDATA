@@ -113,7 +113,7 @@ describe('TaxNetHandoverService', () => {
   // ── push ──────────────────────────────────────────────────────────────────
   it('push: links those already registered and registers only those the tax system does not have', async () => {
     fetchMock
-      .mockResolvedValueOnce(reply(200, { results: [{ ref: 'p1', matched: true, tin: '01234567-0001' }, { ref: 'p2', matched: false }] }))
+      .mockResolvedValueOnce(reply(200, { data: [{ ref: 'p1', matched: true, tin: '01234567-0001' }, { ref: 'p2', matched: false }], meta: { count: 2 } }))
       .mockResolvedValueOnce(reply(200, { results: [{ sourceCaseId: 'p2', status: 'REGISTERED', tin: '07654321-0001' }] }));
     const r = await svc.push('s1', { kind: 'pit' });
     expect(r.pit).toMatchObject({ candidates: 2, linked: 1, registered: 1, pending: 0, failed: 0 });
@@ -123,7 +123,7 @@ describe('TaxNetHandoverService', () => {
   });
 
   it('push: a person with no answer from the lookup is NOT registered', async () => {
-    fetchMock.mockResolvedValueOnce(reply(200, { results: [{ ref: 'p1', matched: true, tin: '01234567-0001' }] })); // p2 unanswered
+    fetchMock.mockResolvedValueOnce(reply(200, { data: [{ ref: 'p1', matched: true, tin: '01234567-0001' }, { ref: 'p2', error: { code: 'INVALID_ITEM', message: 'bad' } }], meta: { count: 2 } })); // p2 unanswered (error entry)
     const r = await svc.push('s1', { kind: 'pit' });
     expect(r.pit).toMatchObject({ linked: 1, registered: 0, failed: 1 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -133,7 +133,7 @@ describe('TaxNetHandoverService', () => {
     store.set('p4', tp('p4'));
     (svc as any).idsFor.mockImplementation(async (w: any) => (String(w).includes('INDIVIDUAL') ? ['p1', 'p2', 'p4'] : []));
     fetchMock
-      .mockResolvedValueOnce(reply(200, { results: ['p1', 'p2', 'p4'].map((ref) => ({ ref, matched: false })) }))
+      .mockResolvedValueOnce(reply(200, { data: ['p1', 'p2', 'p4'].map((ref) => ({ ref, matched: false })), meta: { count: 3 } }))
       .mockResolvedValueOnce(reply(200, { results: [
         { sourceCaseId: 'p1', status: 'PENDING_APPROVAL' }, { sourceCaseId: 'p2', status: 'ERROR', error: 'bad NIN' }, { sourceCaseId: 'p4', status: 'ALREADY_REGISTERED', tin: '05555555-0001' }] }));
     const r = await svc.push('s1', { kind: 'pit' });
