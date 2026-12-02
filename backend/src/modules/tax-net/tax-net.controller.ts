@@ -4,6 +4,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiTags, ApiOperation, ApiConsumes } from '@nestjs/swagger';
 import { TaxNetService, type NetStatus } from './tax-net.service';
 import { TaxNetHandoverService, type HandoverKind } from './tax-net-handover.service';
+import { TaxSystemSyncService } from './tax-system-sync.service';
 import { StaffAuthGuard } from '../../common/guards/staff-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -14,7 +15,7 @@ import { CurrentStaff } from '../../common/decorators/current-staff.decorator';
 @UseGuards(StaffAuthGuard, RolesGuard)
 @Controller('tax-net')
 export class TaxNetController {
-  constructor(private service: TaxNetService, private handover: TaxNetHandoverService) {}
+  constructor(private service: TaxNetService, private handover: TaxNetHandoverService, private sync: TaxSystemSyncService) {}
 
   @Get('report')
   @ApiOperation({ summary: 'Tax-net comparative — Captured / Unverified / Invisible, ranked by observed inflow' })
@@ -27,6 +28,20 @@ export class TaxNetController {
       limit: q.limit ? parseInt(q.limit, 10) : undefined,
       payeGap: q.payeGap === 'true' || q.payeGap === '1',
     });
+  }
+
+  @Post('kirs-confirm/start')
+  @Roles('SUPER_ADMIN', 'ADMIN')
+  @ApiOperation({ summary: 'Read the State Tax System registry and record, per taxpayer, whether it confirms the TIN (reads only; changes nothing)' })
+  startKirsConfirm(@CurrentStaff() u: any) {
+    return this.sync.start(u.id);
+  }
+
+  @Get('kirs-confirm/status')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
+  @ApiOperation({ summary: 'Progress of the latest confirmation run, and what the findings add up to' })
+  kirsConfirmStatus() {
+    return this.sync.status();
   }
 
   @Get('tax-system/status')

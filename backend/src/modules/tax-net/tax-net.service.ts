@@ -161,7 +161,10 @@ export class TaxNetService {
     };
 
     const total = list.length;
-    const rows = list.slice((page - 1) * limit, (page - 1) * limit + limit);
+    const pageRows = list.slice((page - 1) * limit, (page - 1) * limit + limit);
+    // what the State Tax System said about each (from the latest confirmation run); none if it has never been run
+    const kirs = await this.kirsFindings(pageRows.map((r) => r.id));
+    const rows = pageRows.map((r) => ({ ...r, kirs: kirs.get(r.id) ?? null }));
 
     return {
       summary: {
@@ -190,6 +193,20 @@ export class TaxNetService {
    *        lookup/registration fails or the link is not set up → error, nothing
    *        is written (a failed lookup is never treated as "not registered").
    */
+  private async kirsFindings(ids: string[]): Promise<Map<string, { result: string; status: string | null; checkedAt: Date }>> {
+    const out = new Map<string, { result: string; status: string | null; checkedAt: Date }>();
+    if (!ids.length) return out;
+    try {
+      const rows = await this.prisma.$queryRawUnsafe<{ taxpayerId: string; result: string; kirsStatus: string | null; checkedAt: Date }[]>(
+        `SELECT "taxpayerId", "result", "kirsStatus", "checkedAt" FROM "taxpayer_kirs_checks" WHERE "taxpayerId" = ANY($1::text[])`, ids,
+      );
+      for (const r of rows) out.set(r.taxpayerId, { result: r.result, status: r.kirsStatus, checkedAt: r.checkedAt });
+    } catch {
+      // the table does not exist until the first confirmation run: the report simply has no findings yet
+    }
+    return out;
+  }
+
   /**
    * A read-only check of the link to the State Tax System: /health (needs no sign-in), then /sync/manifest (signs in and
    * reads the record counts). It registers nothing and links nothing, and each step reports in plain words what went

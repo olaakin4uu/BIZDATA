@@ -1190,3 +1190,34 @@ model TriageRecommendation {
   @@index([runId])
   @@index([status])
 }
+
+/// What the State Tax System said about a FINDATA taxpayer in the latest confirmation run (see tax-system-sync.service.ts).
+model TaxpayerKirsCheck {
+  taxpayerId     String   @id
+  result         String   // CONFIRMED | TIN_MISMATCH | TIN_DELETED_IN_KIRS | NIN_MATCH | RC_MATCH | TIN_NOT_IN_KIRS | NOT_FOUND
+  kirsStatus     String?  // ACTIVE | DORMANT | DEREGISTERED | SUSPENDED
+  kirsTaxpayerId String?
+  kirsTinEnc     String?  // the TIN the tax system holds, where FINDATA has none or a different one (encrypted)
+  runId          String
+  checkedAt      DateTime @default(now())
+
+  @@index([result])
+  @@map("taxpayer_kirs_checks")
+}
+
+model TaxSystemSyncRun {
+  id              String    @id @default(uuid())
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  heartbeatAt     DateTime  @default(now())
+  status          String    // RUNNING | COMPLETE | INCOMPLETE | FAILED | INTERRUPTED
+  startedBy       String?
+  asOf            String?
+  expectedRecords Int?
+  recordsRead     Int       @default(0)
+  pagesRead       Int       @default(0)
+  summary         Json?
+  error           String?
+
+  @@map("tax_system_sync_runs")
+}

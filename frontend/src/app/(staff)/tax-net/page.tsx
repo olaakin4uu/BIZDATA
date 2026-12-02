@@ -10,6 +10,7 @@ import { Input } from '@/components/Field';
 import PageContainer from '@/components/PageContainer';
 import HandoverPanel from './HandoverPanel';
 import TaxSystemStatus from './TaxSystemStatus';
+import ConfirmAgainstKirs, { KirsBadge } from './ConfirmAgainstKirs';
 
 const NET_META: Record<NetStatus, { label: string; chip: string; dot: string; desc: string }> = {
   CAPTURED:   { label: 'Captured',   chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500', desc: 'Has the truth-of-record ID (RC / TIN)' },
@@ -117,6 +118,9 @@ export default function TaxNetPage() {
 
       {/* Is the State Tax System connected? A read-only check */}
       <TaxSystemStatus />
+
+      {/* What the State Tax System says about each taxpayer */}
+      <ConfirmAgainstKirs />
 
       {/* Hand the not-yet-registered list to the State Tax System */}
       <HandoverPanel onChanged={load} />
@@ -226,6 +230,7 @@ export default function TaxNetPage() {
                     <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium ring-1 ${NET_META[r.netStatus].chip}`}>
                       <span className={`h-1.5 w-1.5 rounded-full ${NET_META[r.netStatus].dot}`} />{NET_META[r.netStatus].label}
                     </span>
+                    <KirsBadge kirs={r.kirs} />
                   </td>
                   <td className="px-4 py-3">
                     {r.type !== 'CORPORATE' ? (

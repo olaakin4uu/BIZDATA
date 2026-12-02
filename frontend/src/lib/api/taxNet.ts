@@ -22,6 +22,8 @@ export interface TaxNetRow {
   providers: string[];
   sourceProvider: string | null;
   providerCount: number;
+  /** What the State Tax System said in the latest confirmation run; null if it has not been run. */
+  kirs?: { result: string; status: string | null; checkedAt: string } | null;
 }
 
 export interface TaxNetReport {
@@ -67,6 +69,13 @@ export const taxNetApi = {
       method: 'POST',
       body: opts,
     }),
+
+  // ── Confirm every taxpayer against the State Tax System (reads only) ──
+  kirsConfirmStart: () => apiFetch<{ runId: string }>('/tax-net/kirs-confirm/start', { method: 'POST' }),
+  kirsConfirmStatus: () => apiFetch<{
+    configured: boolean; checkedAt: string | null; counts: Record<string, number>; error?: string;
+    run: { id: string; status: string; startedAt: string; finishedAt: string | null; expectedRecords: number | null; recordsRead: number; pagesRead: number; error: string | null } | null;
+  }>('/tax-net/kirs-confirm/status'),
 
   // ── The link to the State Tax System: a read-only check ──
   taxSystemStatus: () => apiFetch<{
