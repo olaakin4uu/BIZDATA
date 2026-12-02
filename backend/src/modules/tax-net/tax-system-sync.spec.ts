@@ -1,5 +1,5 @@
 import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
-import { TaxSystemSyncService, normaliseRc } from './tax-system-sync.service';
+import { TaxSystemSyncService, normaliseRc, tinVariants } from './tax-system-sync.service';
 
 /**
  * Confirming FINDATA's taxpayers against the State Tax System's registry. The registry is trusted only if it was read in
@@ -188,5 +188,58 @@ describe('TaxSystemSyncService', () => {
 
   it('lists the LGAs it has learned', async () => {
     expect(await svc.listLgas()).toEqual([{ code: '21', name: 'Fagge' }]);
+  });
+
+  describe('the tax system holds more than one number per taxpayer', () => {
+    it('tries a TIN in the spellings a provider may have used', () => {
+      expect(tinVariants('123456780001')).toEqual(expect.arrayContaining(['123456780001', '12345678-0001', '12345678']));
+      expect(tinVariants('12345678-0001')).toEqual(expect.arrayContaining(['12345678-0001', '123456780001', '12345678']));
+      expect(tinVariants('0123456')).toEqual(expect.arrayContaining(['0123456', '123456', '00123456']));
+      expect(tinVariants('  ')).toEqual([]);
+    });
+
+    const addRows = (...x: Row[]) => rows.push(...x);
+
+    it('FINDATA\'s number is the federal TIN KIRS holds: confirmed, and KIRS\'s own TIN is kept to link', async () => {
+      addRows({ id: 'f1', tinIndex: idx('12345678-0001'), ninIndex: null, cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([rec({ tin: '2403100000010', jtbTin: '123456780001', type: 'INDIVIDUAL' })], f);
+      expect(f.get('f1')).toMatchObject({ result: 'CONFIRMED_FEDERAL', kirsTin: '2403100000010' });
+    });
+
+    it('FINDATA\'s number is an earlier TIN of the taxpayer', async () => {
+      addRows({ id: 'f2', tinIndex: idx('OLD-TIN-1'), ninIndex: null, cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([rec({ tin: '2403100000011', previousTins: ['OLD-TIN-1'] })], f);
+      expect(f.get('f2')).toMatchObject({ result: 'TIN_SUPERSEDED', kirsTin: '2403100000011' });
+    });
+
+    it('the "TIN" FINDATA saved is really the person\'s NIN', async () => {
+      addRows({ id: 'f3', tinIndex: idx('12345678901'), ninIndex: null, cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([rec({ tin: '2403100000012', nin: '12345678901' })], f);
+      expect(f.get('f3')).toMatchObject({ result: 'TIN_HOLDS_NIN', kirsTin: '2403100000012' });
+    });
+
+    it('the tax system\'s own TIN beats its federal TIN when both are held', async () => {
+      addRows({ id: 'f4', tinIndex: idx('2403100000013'), ninIndex: null, cacRcNumber: null }, { id: 'f5', tinIndex: idx('12345678-0001'), ninIndex: null, cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([rec({ tin: '2403100000013', jtbTin: '12345678-0001' })], f);
+      expect(f.get('f4')?.result).toBe('CONFIRMED');
+    });
+
+    it('a federal TIN under a different NIN is a mismatch, not a confirmation', async () => {
+      addRows({ id: 'f6', tinIndex: idx('12345678-0001'), ninIndex: idx('N-ELSE'), cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([rec({ tin: '2403100000014', jtbTin: '12345678-0001', nin: 'N-OTHER' })], f);
+      expect(f.get('f6')?.result).toBe('TIN_MISMATCH');
+    });
+
+    it('a deleted KIRS record still finds the TIN FINDATA holds', async () => {
+      addRows({ id: 'f7', tinIndex: idx('2403100000015'), ninIndex: null, cacRcNumber: null });
+      const f = new Map();
+      await svc.matchPage([{ id: 'k15', tin: '2403100000015', deleted: true, updatedAt: 'x' }], f);
+      expect(f.get('f7')?.result).toBe('TIN_DELETED_IN_KIRS');
+    });
   });
 });

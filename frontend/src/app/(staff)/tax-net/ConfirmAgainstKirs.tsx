@@ -9,7 +9,10 @@ type Status = Awaited<ReturnType<typeof taxNetApi.kirsConfirmStatus>>;
 /** What each finding means, in plain words. Order is the order they are listed on the card. */
 const MEANING: { key: string; label: string; tone: string; help: string }[] = [
   { key: 'CONFIRMED', label: 'Confirmed by KIRS', tone: 'text-emerald-700', help: 'the tax system holds this TIN' },
-  { key: 'TIN_NOT_IN_KIRS', label: 'TIN not in KIRS', tone: 'text-rose-700', help: 'FINDATA holds a TIN the tax system does not have: check the source' },
+  { key: 'CONFIRMED_FEDERAL', label: 'Confirmed (federal TIN)', tone: 'text-emerald-700', help: "FINDATA's number is the federal TIN KIRS holds for this taxpayer; KIRS's own TIN can be linked" },
+  { key: 'TIN_HOLDS_NIN', label: 'A NIN saved as the TIN', tone: 'text-sky-700', help: "the number saved as a TIN is really this person's NIN; KIRS's TIN can be linked" },
+  { key: 'TIN_SUPERSEDED', label: 'Earlier TIN', tone: 'text-amber-700', help: 'this is an earlier TIN of the taxpayer; KIRS now holds a newer one' },
+  { key: 'TIN_NOT_IN_KIRS', label: 'Number not found in KIRS', tone: 'text-rose-700', help: "FINDATA holds a number that is none of KIRS's TINs, federal TINs, earlier TINs or NINs: check the source" },
   { key: 'TIN_MISMATCH', label: 'Different TIN or NIN', tone: 'text-rose-700', help: 'the tax system holds another TIN for the same person, or this TIN under another NIN' },
   { key: 'TIN_DELETED_IN_KIRS', label: 'Deleted in KIRS', tone: 'text-amber-700', help: 'the tax system has marked this TIN deleted' },
   { key: 'NIN_MATCH', label: 'In KIRS, TIN can be linked', tone: 'text-sky-700', help: 'no TIN here, but the tax system has this NIN: press Register to link its TIN' },
@@ -19,7 +22,10 @@ const MEANING: { key: string; label: string; tone: string; help: string }[] = [
 
 const SHORT: Record<string, { text: string; cls: string }> = {
   CONFIRMED: { text: 'KIRS ✓', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200' },
-  TIN_NOT_IN_KIRS: { text: 'TIN not in KIRS', cls: 'bg-rose-50 text-rose-700 ring-rose-200' },
+  CONFIRMED_FEDERAL: { text: 'KIRS ✓ (federal TIN)', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200' },
+  TIN_HOLDS_NIN: { text: 'NIN saved as TIN', cls: 'bg-sky-50 text-sky-700 ring-sky-200' },
+  TIN_SUPERSEDED: { text: 'Earlier TIN', cls: 'bg-amber-50 text-amber-700 ring-amber-200' },
+  TIN_NOT_IN_KIRS: { text: 'Not found in KIRS', cls: 'bg-rose-50 text-rose-700 ring-rose-200' },
   TIN_MISMATCH: { text: 'KIRS: different TIN', cls: 'bg-rose-50 text-rose-700 ring-rose-200' },
   TIN_DELETED_IN_KIRS: { text: 'Deleted in KIRS', cls: 'bg-amber-50 text-amber-700 ring-amber-200' },
   NIN_MATCH: { text: 'In KIRS: link TIN', cls: 'bg-sky-50 text-sky-700 ring-sky-200' },

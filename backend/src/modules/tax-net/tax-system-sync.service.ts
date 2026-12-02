@@ -18,16 +18,44 @@ import { TaxAppClient, type TaxAppTaxpayer } from '../tax-app/tax-app.client';
  */
 export type KirsResult =
   | 'CONFIRMED'            // the tax system holds this TIN (and it is not a different person's NIN)
+  | 'CONFIRMED_FEDERAL'    // FINDATA's TIN is the federal TIN the tax system holds for this taxpayer: its own TIN can be linked
+  | 'TIN_SUPERSEDED'       // FINDATA's TIN is an earlier TIN of this taxpayer: the tax system now holds a newer one
+  | 'TIN_HOLDS_NIN'        // the number FINDATA saved as a TIN is really this person's NIN: the tax system's TIN can be linked
   | 'TIN_MISMATCH'         // the tax system holds a different TIN for the same person, or this TIN under a different NIN
   | 'TIN_DELETED_IN_KIRS'  // the tax system marks this TIN deleted
   | 'NIN_MATCH'            // no TIN here, but the tax system has this NIN: its TIN can be linked
   | 'RC_MATCH'             // the same for a company, by RC number
-  | 'TIN_NOT_IN_KIRS'      // FINDATA holds a TIN the tax system does not have
+  | 'TIN_NOT_IN_KIRS'      // FINDATA holds a number that is none of the tax system's TINs, federal TINs, earlier TINs or NINs
   | 'NOT_FOUND';           // no TIN here, and the tax system has neither the NIN nor the RC number
 
 export interface Finding { result: KirsResult; kirsStatus: string | null; kirsTaxpayerId: string | null; kirsTin: string | null }
 
-const RANK: Record<string, number> = { CONFIRMED: 5, TIN_MISMATCH: 4, TIN_DELETED_IN_KIRS: 3, NIN_MATCH: 2, RC_MATCH: 2 };
+const RANK: Record<string, number> = {
+  CONFIRMED: 6, CONFIRMED_FEDERAL: 5, TIN_MISMATCH: 4, TIN_SUPERSEDED: 4, TIN_DELETED_IN_KIRS: 3, TIN_HOLDS_NIN: 3, NIN_MATCH: 2, RC_MATCH: 2,
+};
+/** Findings that carry the tax system's own TIN (kept encrypted) so it can be linked. */
+const CARRIES_KIRS_TIN = new Set(['NIN_MATCH', 'RC_MATCH', 'TIN_MISMATCH', 'CONFIRMED_FEDERAL', 'TIN_SUPERSEDED', 'TIN_HOLDS_NIN']);
+
+/**
+ * FINDATA keeps a TIN exactly as the provider wrote it (dashes, spaces and all) and looks it up by a hash of that text, so
+ * one TIN has to be tried in the spellings it is likely to have been written in.
+ */
+export function tinVariants(v: unknown): string[] {
+  const raw = String(v ?? '').trim();
+  if (!raw) return [];
+  const out = new Set<string>([raw, raw.toUpperCase()]);
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (digits) {
+    out.add(digits);
+    if (digits.length === 12) { out.add(`${digits.slice(0, 8)}-${digits.slice(8)}`); out.add(digits.slice(0, 8)); }
+    if (digits.length === 14) out.add(`${digits.slice(0, 10)}-${digits.slice(10)}`);
+    if (digits.length === 17) out.add(`${digits.slice(0, 13)}-${digits.slice(13)}`);
+    if (digits.length <= 8) { out.add(digits.replace(/^0+(?=\d)/, '')); out.add(digits.padStart(8, '0')); }
+    const head = /^(\d{7,13})-?0001$/.exec(raw.replace(/\s/g, ''));      // the "-0001" head-office suffix
+    if (head) out.add(head[1]);
+  }
+  return [...out].filter(Boolean);
+}
 
 /** RC numbers are written "RC1804528", "1804528", "RC 01804528"...: compare the digits, without the RC and without leading zeros. */
 export function normaliseRc(v: unknown): string {
@@ -218,13 +246,25 @@ export class TaxSystemSyncService {
     byRcGiven?: Map<string, { id: string; tinIndex: string | null; ninIndex: string | null; cacRcNumber: string | null }[]>,
   ): Promise<void> {
     const byRc = byRcGiven ?? await this.loadRcMap();
-    const tinIdx = new Set<string>(); const ninIdx = new Set<string>();
     const idx = (v?: string | null) => (v ? this.crypto.blindIndex(String(v).trim()) : null);
+    // every number the tax system holds for a record that FINDATA might have saved as the TIN, with where it came from
+    type Source = 'tin' | 'jtb' | 'prev' | 'nin';
+    const ORDER: Source[] = ['tin', 'jtb', 'prev', 'nin'];
+    const candidates = new Map<TaxAppTaxpayer, { index: string; source: Source }[]>();
+    const tinIdx = new Set<string>(); const ninIdx = new Set<string>();
     for (const r of records) {
-      const t = idx(r.tin); if (t) tinIdx.add(t);
+      const list: { index: string; source: Source }[] = [];
+      const add = (value: unknown, source: Source) => {
+        for (const variant of tinVariants(value)) { const i = idx(variant); if (i) { list.push({ index: i, source }); tinIdx.add(i); } }
+      };
+      add(r.tin, 'tin');
       if (!r.deleted) {
+        add(r.jtbTin, 'jtb');
+        for (const p of r.previousTins ?? []) add(p, 'prev');
+        add(r.nin, 'nin');                                  // a NIN that was saved in the TIN field
         const n = idx(r.nin); if (n) ninIdx.add(n);
       }
+      candidates.set(r, list);
     }
     const rows = tinIdx.size || ninIdx.size
       ? await this.prisma.$queryRawUnsafe<{ id: string; tinIndex: string | null; ninIndex: string | null; cacRcNumber: string | null }[]>(
@@ -240,17 +280,23 @@ export class TaxSystemSyncService {
       if (!cur || (RANK[f.result] ?? 0) > (RANK[cur.result] ?? 0)) findings.set(id, f);
     };
     for (const r of records) {
-      const tinI = idx(r.tin);
-      const tinHit = tinI ? byTin.get(tinI) : undefined;
       const base = { kirsStatus: r.status ?? null, kirsTaxpayerId: r.id ?? null, kirsTin: r.tin ?? null };
+      // which of the tax system's numbers for this record is the one FINDATA holds as a TIN?
+      let hit: { row: (typeof rows)[number]; source: Source } | undefined;
+      for (const source of ORDER) {
+        const found = (candidates.get(r) ?? []).filter((c) => c.source === source).map((c) => byTin.get(c.index)).find(Boolean);
+        if (found) { hit = { row: found, source }; break; }
+      }
       if (r.deleted) {
-        if (tinHit) keep(tinHit.id, { result: 'TIN_DELETED_IN_KIRS', ...base });
+        if (hit) keep(hit.row.id, { result: 'TIN_DELETED_IN_KIRS', ...base });
         continue;
       }
-      if (tinHit) {
+      if (hit) {
         const ninI = idx(r.nin);
-        const sameNin = !ninI || !tinHit.ninIndex || ninI === tinHit.ninIndex;
-        keep(tinHit.id, { result: sameNin ? 'CONFIRMED' : 'TIN_MISMATCH', ...base });
+        const sameNin = hit.source === 'nin' || !ninI || !hit.row.ninIndex || ninI === hit.row.ninIndex;
+        const result: KirsResult = !sameNin ? 'TIN_MISMATCH'
+          : hit.source === 'tin' ? 'CONFIRMED' : hit.source === 'jtb' ? 'CONFIRMED_FEDERAL' : hit.source === 'prev' ? 'TIN_SUPERSEDED' : 'TIN_HOLDS_NIN';
+        keep(hit.row.id, { result, ...base });
         continue;
       }
       const ninI = idx(r.nin);
@@ -282,7 +328,7 @@ export class TaxSystemSyncService {
         summary[f.result] = (summary[f.result] ?? 0) + 1;
         ids.push(t.id); results.push(f.result); sts.push(f.kirsStatus); kids.push(f.kirsTaxpayerId);
         // the tax system's TIN is kept (encrypted) only where FINDATA has none, or a different one
-        tins.push(f.kirsTin && (f.result === 'NIN_MATCH' || f.result === 'RC_MATCH' || f.result === 'TIN_MISMATCH') ? this.crypto.encrypt(f.kirsTin) : null);
+        tins.push(f.kirsTin && CARRIES_KIRS_TIN.has(f.result) ? this.crypto.encrypt(f.kirsTin) : null);
       }
       await this.prisma.$executeRawUnsafe(
         `INSERT INTO "taxpayer_kirs_checks" ("taxpayerId", "result", "kirsStatus", "kirsTaxpayerId", "kirsTinEnc", "runId", "checkedAt")
