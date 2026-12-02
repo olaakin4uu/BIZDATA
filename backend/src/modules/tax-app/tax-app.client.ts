@@ -8,8 +8,13 @@ import { randomUUID } from 'crypto';
  * system to register them through its own registration process.
  *
  * Configured by env:
- *   TAX_APP_BASE_URL  e.g. https://<tax-system-host>/api/partner/v1
- *   TAX_APP_API_KEY   key issued to FINDATA (sent as x-api-key)
+ *   TAX_APP_BASE_URL       e.g. https://<tax-system-host>/api/partner/v1
+ * and ONE of the two ways of signing in:
+ *   TAX_APP_CLIENT_ID + TAX_APP_CLIENT_SECRET   OAuth 2.0 client credentials (what the eeziTax partner API uses):
+ *                          a one-hour bearer token from {BASE}/oauth/token, asked for with the scope each call needs
+ *                          (taxpayers.read for lookups, registrations.write for registrations)
+ *   TAX_APP_API_KEY        a static key, sent as x-api-key
+ * The client id and secret win when both are set.
  *
  * Fail-closed: if the tax system is not configured, or a call fails, nothing is
  * registered and nothing is written in BIZDATA. There is no fallback number.
@@ -95,42 +100,114 @@ export class TaxAppClient {
 
   private get baseUrl() { return (process.env.TAX_APP_BASE_URL || '').replace(/\/$/, ''); }
   private get apiKey() { return process.env.TAX_APP_API_KEY || ''; }
+  private get clientId() { return process.env.TAX_APP_CLIENT_ID || ''; }
+  private get clientSecret() { return process.env.TAX_APP_CLIENT_SECRET || ''; }
+  private get usesOAuth() { return !!(this.clientId && this.clientSecret); }
 
-  isConfigured(): boolean { return !!(this.baseUrl && this.apiKey); }
+  /** Bearer tokens by scope, kept until a minute before they expire. */
+  private readonly tokens = new Map<string, { token: string; expiresAt: number }>();
+
+  isConfigured(): boolean { return !!(this.baseUrl && (this.usesOAuth || this.apiKey)); }
 
   /** Throws a clear 503 when the link to the tax system is not set up. */
   assertConfigured(): void {
     if (!this.isConfigured()) {
       throw new ServiceUnavailableException(
-        'The State Tax System is not connected (TAX_APP_BASE_URL / TAX_APP_API_KEY are not set). ' +
+        'The State Tax System is not connected (TAX_APP_BASE_URL and either TAX_APP_CLIENT_ID + TAX_APP_CLIENT_SECRET or TAX_APP_API_KEY are not set). ' +
         'Registration needs the tax system; FINDATA does not issue its own numbers.',
       );
     }
   }
 
-  private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any }> {
-    this.assertConfigured();
+  /** The permission a call needs: lookups read the registry, everything else registers. */
+  private static scopeFor(path: string): string {
+    return path.startsWith('/identity') ? 'taxpayers.read' : 'registrations.write';
+  }
+
+  /**
+   * A bearer token for one scope, asked for with the client id and secret in the form body (the tax system also accepts
+   * HTTP Basic). Any failure throws with the tax system's own reason where it gives one, so a failed sign-in is never
+   * mistaken for "not registered". The token endpoint is limited to 30 calls a minute per address, hence the cache.
+   */
+  private async bearer(scope: string, fresh = false): Promise<string> {
+    const hit = this.tokens.get(scope);
+    if (!fresh && hit && hit.expiresAt - 60_000 > Date.now()) return hit.token;
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), TaxAppClient.TIMEOUT_MS);
+    let res: { status: number; headers?: any; json: () => Promise<any> };
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': this.apiKey,
-          ...(method === 'POST' ? { 'Idempotency-Key': randomUUID() } : {}),
-        },
-        body: body === undefined ? undefined : JSON.stringify(body),
+      const form = new URLSearchParams({ grant_type: 'client_credentials', scope, client_id: this.clientId, client_secret: this.clientSecret });
+      res = await fetch(`${this.baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString(),
         signal: ctrl.signal,
       });
-      const data: any = await res.json().catch(() => ({}));
-      return { status: res.status, data };
     } catch (e: any) {
-      this.logger.warn(`Tax system call ${method} ${path} failed: ${e?.message}`);
-      throw new ServiceUnavailableException('The State Tax System did not respond. Nothing was registered; try again later.');
+      this.logger.warn(`Tax system sign-in failed: ${e?.message}`);
+      throw new ServiceUnavailableException('The State Tax System did not respond to sign-in. Nothing was registered; try again later.');
     } finally {
       clearTimeout(timer);
     }
+    const data: any = await res.json().catch(() => ({}));
+    const reason = data?.error_description ? ` (${data.error_description})` : '';
+    this.logger.warn(res.status >= 300 ? `Tax system refused the sign-in: HTTP ${res.status} ${data?.error ?? ''}, scope ${scope}` : '');
+
+    if (res.status === 403) {
+      throw new ServiceUnavailableException(`The State Tax System refused the sign-in: this server's IP address is not on its allow-list${reason}. Nothing was registered.`);
+    }
+    if (res.status === 429) {
+      const wait = Number(res.headers?.get?.('retry-after'));
+      throw new ServiceUnavailableException(`The State Tax System is limiting sign-ins; try again ${wait > 0 ? `in ${wait} seconds` : 'in a minute'}. Nothing was registered.`);
+    }
+    if (res.status === 400 && data?.error === 'invalid_scope') {
+      throw new ServiceUnavailableException(`The State Tax System has not given FINDATA the permission "${scope}"${reason}. Nothing was registered.`);
+    }
+    if (res.status < 200 || res.status >= 300 || !data?.access_token) {
+      throw new ServiceUnavailableException(`The State Tax System refused the sign-in (HTTP ${res.status}${data?.error ? `: ${data.error}` : ''}${reason}). Nothing was registered.`);
+    }
+    // scopes the client does not hold are left out of the answer, so check the one asked for was granted
+    if (typeof data.scope === 'string' && !data.scope.split(/\s+/).includes(scope)) {
+      throw new ServiceUnavailableException(`The State Tax System did not grant the permission "${scope}" to FINDATA. Nothing was registered.`);
+    }
+    const seconds = Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600;
+    this.tokens.set(scope, { token: String(data.access_token), expiresAt: Date.now() + seconds * 1000 });
+    return String(data.access_token);
+  }
+
+  private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any }> {
+    this.assertConfigured();
+    const scope = TaxAppClient.scopeFor(path);
+    // one retry, only if a token that looked valid is turned down (it may have been revoked or rotated)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const auth: Record<string, string> = this.usesOAuth
+        ? { Authorization: `Bearer ${await this.bearer(scope, attempt > 0)}` }
+        : { 'x-api-key': this.apiKey };
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), TaxAppClient.TIMEOUT_MS);
+      try {
+        const res = await fetch(`${this.baseUrl}${path}`, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            ...auth,
+            ...(method === 'POST' ? { 'Idempotency-Key': randomUUID() } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        const data: any = await res.json().catch(() => ({}));
+        if (res.status === 401 && this.usesOAuth && attempt === 0) { this.tokens.delete(scope); continue; }
+        return { status: res.status, data };
+      } catch (e: any) {
+        this.logger.warn(`Tax system call ${method} ${path} failed: ${e?.message}`);
+        throw new ServiceUnavailableException('The State Tax System did not respond. Nothing was registered; try again later.');
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw new ServiceUnavailableException('The State Tax System refused the sign-in. Nothing was registered.');
   }
 
   /**

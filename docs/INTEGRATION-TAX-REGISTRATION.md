@@ -62,8 +62,18 @@ that TIN (possible duplicate record — reviewed by staff, never auto-merged).
 
 ```
 TAX_APP_BASE_URL=https://<tax-system-host>/api/partner/v1
-TAX_APP_API_KEY=<key issued to FINDATA, registration scope>
+# sign in with OAuth 2.0 client credentials (the eeziTax partner API), ...
+TAX_APP_CLIENT_ID=<client id issued to FINDATA>
+TAX_APP_CLIENT_SECRET=<client secret>
+# ... or, if the tax system issues a static key instead:
+# TAX_APP_API_KEY=<key issued to FINDATA, registration scope>
 ```
+
+With a client id and secret, FINDATA gets a one-hour bearer token from `{TAX_APP_BASE_URL}/oauth/token` (form body,
+`grant_type=client_credentials`) and keeps it until a minute before it expires. It asks for one scope per call:
+`taxpayers.read` for the identity lookups, `registrations.write` for registrations. The tax system limits that
+endpoint to 30 calls a minute per IP address, and answers 403 when the calling IP is not on the client's allow-list
+(FINDATA's server IP must be given to the tax system first).
 
 Without both, registration (single, bulk and PAYE) is refused with a clear
 message. Every action is written to the audit log; TINs are not written to it.
@@ -106,4 +116,4 @@ A result missing for an item counts as failed, never as "not registered". A non-
 whole batch and nothing in it is applied. FINDATA only ever stores a TIN / PAYE number that the
 tax system returned (or that came back in the returned Excel).
 
-Settings: `TAX_APP_BASE_URL`, `TAX_APP_API_KEY` (registration scope).
+Settings: `TAX_APP_BASE_URL` and either `TAX_APP_CLIENT_ID` + `TAX_APP_CLIENT_SECRET` or `TAX_APP_API_KEY`.

@@ -118,14 +118,16 @@ Set on the BIZDATA backend:
 
 ```
 TAX_APP_BASE_URL=https://<the-tax-app-host>/api/partner/v1
-TAX_APP_API_KEY=<key the Tax app issues to BIZDATA>
+TAX_APP_CLIENT_ID=<client id the Tax app issues to BIZDATA>
+TAX_APP_CLIENT_SECRET=<client secret>
+# (or TAX_APP_API_KEY=<static key> if the Tax app issues one instead; see INTEGRATION-TAX-REGISTRATION.md)
 ```
 
 BIZDATA will then POST to:
 
 ```
 POST {TAX_APP_BASE_URL}/paye/registrations
-x-api-key: {TAX_APP_API_KEY}
+Authorization: Bearer <token from {TAX_APP_BASE_URL}/oauth/token, scope registrations.write>   (or x-api-key: {TAX_APP_API_KEY})
 Idempotency-Key: <uuid>
 Content-Type: application/json
 
