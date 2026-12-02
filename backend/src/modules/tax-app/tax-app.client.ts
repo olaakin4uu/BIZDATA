@@ -23,6 +23,43 @@ import { randomUUID } from 'crypto';
  * docs/INTEGRATION-TAX-REGISTRATION.md (individual / business-name registration).
  */
 
+/** A taxpayer as the State Tax System documents it (GET /taxpayers). A deleted record may carry only id, tin, deleted and updatedAt. */
+export interface TaxAppTaxpayer {
+  id: string;
+  tin?: string | null; nin?: string | null; rcNumber?: string | null; cacNumber?: string | null;
+  type?: 'INDIVIDUAL' | 'CORPORATE';
+  legalForm?: string | null;
+  status?: 'ACTIVE' | 'DORMANT' | 'DEREGISTERED' | 'SUSPENDED';
+  fullName?: string | null; firstName?: string | null; middleName?: string | null; lastName?: string | null; businessName?: string | null;
+  dateOfBirth?: string | null; dateOfIncorporation?: string | null; registrationDate?: string | null;
+  lgaCode?: string | null; lgaName?: string | null; wardCode?: string | null; taxOffice?: string | null;
+  sector?: string | null; isEmployer?: boolean | null;
+  email?: string | null; phone?: string | null; address?: string | null; stateOfResidence?: string | null;
+  previousTins?: string[] | null; jtbTin?: string | null; mergedIntoId?: string | null;
+  ceasedAt?: string | null; ceasedReason?: string | null;
+  deleted: boolean;
+  updatedAt: string;
+}
+export interface TaxAppTaxpayerPage {
+  data: TaxAppTaxpayer[];
+  meta: { count: number; nextCursor: string | null; hasMore: boolean; asOf?: string };
+}
+/** The filters the documentation lists for GET /taxpayers, and no others. */
+export interface TaxAppTaxpayerQuery {
+  /** Strictly greater than; ISO-8601, e.g. 2026-07-23T04:30:00.123456Z. */
+  updatedSince?: string;
+  /** Inclusive upper bound. */
+  updatedUntil?: string;
+  /** The tax system's default is 100; its maximum is not published, so none is assumed. */
+  limit?: number;
+  /** meta.nextCursor from the previous page, unchanged. */
+  cursor?: string;
+  type?: 'INDIVIDUAL' | 'CORPORATE';
+  status?: 'ACTIVE' | 'DORMANT' | 'DEREGISTERED' | 'SUSPENDED';
+  /** Kano LGA code. */
+  lga?: number;
+}
+
 export interface TaxAppLookupQuery { nin?: string | null; rcNumber?: string | null }
 export interface TaxAppLookupResult {
   found: boolean;
@@ -104,11 +141,14 @@ export class TaxAppClient {
    * call to it is refused here and never leaves FINDATA. The sign-in (/oauth/token) is published and is not listed.
    * Paths are the part after TAX_APP_BASE_URL, without the query string.
    */
-  static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string }> = [];
+  static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: string }> = [
+    // Taxpayer registry, delta sync. The documentation has no filter by NIN, TIN or RC number: it is paged, not looked up.
+    { method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' },
+  ];
 
-  private isSpecified(method: string, path: string): boolean {
+  private specifiedEntry(method: string, path: string) {
     const bare = path.split('?')[0];
-    return TaxAppClient.specifiedEndpoints.some((e) => e.method === method && e.path === bare);
+    return TaxAppClient.specifiedEndpoints.find((e) => e.method === method && e.path === bare);
   }
 
   private get baseUrl() { return (process.env.TAX_APP_BASE_URL || '').replace(/\/$/, ''); }
@@ -130,11 +170,6 @@ export class TaxAppClient {
         'Registration needs the tax system; FINDATA does not issue its own numbers.',
       );
     }
-  }
-
-  /** The permission a call needs: lookups read the registry, everything else registers. */
-  private static scopeFor(path: string): string {
-    return path.startsWith('/identity') ? 'taxpayers.read' : 'registrations.write';
   }
 
   /**
@@ -189,14 +224,15 @@ export class TaxAppClient {
     return String(data.access_token);
   }
 
-  private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any }> {
+  private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any; retryAfter?: number }> {
     this.assertConfigured();
-    if (!this.isSpecified(method, path)) {
+    const entry = this.specifiedEntry(method, path);
+    if (!entry) {
       throw new ServiceUnavailableException(
         `${method} ${path.split('?')[0]} is not in the State Tax System's published specification yet, so FINDATA does not call it. Nothing was registered.`,
       );
     }
-    const scope = TaxAppClient.scopeFor(path);
+    const scope = entry.scope;
     // one retry, only if a token that looked valid is turned down (it may have been revoked or rotated)
     for (let attempt = 0; attempt < 2; attempt++) {
       const auth: Record<string, string> = this.usesOAuth
@@ -217,7 +253,8 @@ export class TaxAppClient {
         });
         const data: any = await res.json().catch(() => ({}));
         if (res.status === 401 && this.usesOAuth && attempt === 0) { this.tokens.delete(scope); continue; }
-        return { status: res.status, data };
+        const retryAfter = Number((res as any).headers?.get?.('retry-after'));
+        return { status: res.status, data, ...(retryAfter > 0 ? { retryAfter } : {}) };
       } catch (e: any) {
         this.logger.warn(`Tax system call ${method} ${path} failed: ${e?.message}`);
         throw new ServiceUnavailableException('The State Tax System did not respond. Nothing was registered; try again later.');
@@ -226,6 +263,63 @@ export class TaxAppClient {
       }
     }
     throw new ServiceUnavailableException('The State Tax System refused the sign-in. Nothing was registered.');
+  }
+
+  /** The tax system's own explanation of a failed call: { error: { code, message, requestId } }. */
+  private failure(what: string, r: { status: number; data: any; retryAfter?: number }): ServiceUnavailableException {
+    const code = r.data?.error?.code ? String(r.data.error.code) : '';
+    const id = r.data?.error?.requestId ? ` [request ${r.data.error.requestId}]` : '';
+    if (r.status === 403 && code === 'IP_NOT_ALLOWED') return new ServiceUnavailableException(`${what}: this server's IP address is not on the State Tax System's allow-list.${id}`);
+    if (r.status === 403 && code === 'INSUFFICIENT_SCOPE') return new ServiceUnavailableException(`${what}: the State Tax System has not given FINDATA that permission.${id}`);
+    if (r.status === 429) return new ServiceUnavailableException(`${what}: the State Tax System is limiting requests; try again ${r.retryAfter ? `in ${r.retryAfter} seconds` : 'shortly'}.`);
+    if (r.status === 400) return new ServiceUnavailableException(`${what}: the State Tax System rejected the request${r.data?.error?.message ? ` (${r.data.error.message})` : ''}.${id}`);
+    return new ServiceUnavailableException(`${what} (HTTP ${r.status}${code ? `, ${code}` : ''}).${id}`);
+  }
+
+  /**
+   * One page of the taxpayer registry (GET /taxpayers, delta sync). Only the documented filters are sent, and only
+   * documented values; anything else is refused here. Deleted records come back whatever the filters.
+   */
+  async listTaxpayers(q: TaxAppTaxpayerQuery = {}): Promise<TaxAppTaxpayerPage> {
+    const types = ['INDIVIDUAL', 'CORPORATE'];
+    const statuses = ['ACTIVE', 'DORMANT', 'DEREGISTERED', 'SUSPENDED'];
+    if (q.type !== undefined && !types.includes(q.type)) throw new ServiceUnavailableException(`type must be one of ${types.join(', ')}.`);
+    if (q.status !== undefined && !statuses.includes(q.status)) throw new ServiceUnavailableException(`status must be one of ${statuses.join(', ')}.`);
+    if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit >= 1)) throw new ServiceUnavailableException('limit must be a whole number of 1 or more.');
+    if (q.lga !== undefined && !Number.isInteger(q.lga)) throw new ServiceUnavailableException('lga must be a whole number (Kano LGA code).');
+    for (const k of ['updatedSince', 'updatedUntil'] as const) {
+      if (q[k] !== undefined && Number.isNaN(Date.parse(q[k] as string))) throw new ServiceUnavailableException(`${k} must be an ISO-8601 timestamp.`);
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    const r = await this.call('GET', `/taxpayers${qs.toString() ? `?${qs.toString()}` : ''}`);
+    if (r.status < 200 || r.status >= 300) throw this.failure('The State Tax System refused the taxpayer list', r);
+    const page = r.data;
+    if (!Array.isArray(page?.data) || typeof page?.meta?.hasMore !== 'boolean') {
+      throw new ServiceUnavailableException('The State Tax System returned an unreadable taxpayer page.');
+    }
+    return {
+      data: page.data as TaxAppTaxpayer[],
+      meta: { count: Number(page.meta.count ?? page.data.length), nextCursor: page.meta.nextCursor ?? null, hasMore: page.meta.hasMore, asOf: page.meta.asOf },
+    };
+  }
+
+  /**
+   * Every page of the registry, following meta.nextCursor unchanged until hasMore is false. Stops with an error if the
+   * cursor does not move (a loop) or the page limit is passed, rather than asking again for ever.
+   */
+  async *eachTaxpayerPage(q: Omit<TaxAppTaxpayerQuery, 'cursor'> = {}, maxPages = 100_000): AsyncGenerator<TaxAppTaxpayerPage> {
+    let cursor: string | undefined;
+    for (let n = 0; n < maxPages; n++) {
+      const page = await this.listTaxpayers({ ...q, ...(cursor ? { cursor } : {}) });
+      yield page;
+      if (!page.meta.hasMore) return;
+      if (!page.meta.nextCursor || page.meta.nextCursor === cursor) {
+        throw new ServiceUnavailableException('The State Tax System says there are more taxpayers but gave no new cursor; stopped.');
+      }
+      cursor = page.meta.nextCursor;
+    }
+    throw new ServiceUnavailableException('Stopped: too many pages of taxpayers in one run.');
   }
 
   /**

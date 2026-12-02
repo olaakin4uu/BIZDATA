@@ -1,0 +1,113 @@
+import { ServiceUnavailableException } from '@nestjs/common';
+import { TaxAppClient } from './tax-app.client';
+
+/**
+ * GET /taxpayers is the one registry call the State Tax System has published. FINDATA sends only the filters it lists,
+ * follows the cursor as given, and reports failures in the tax system's own terms.
+ */
+describe('TaxAppClient — GET /taxpayers (published)', () => {
+  const published = TaxAppClient.specifiedEndpoints;   // what the tax system really specifies; tests must leave it as found
+  let fetchMock: jest.Mock;
+  let client: TaxAppClient;
+  const reply = (status: number, body: any, headers: Record<string, string> = {}) => ({
+    status, ok: status < 300, json: async () => body, headers: { get: (k: string) => headers[k.toLowerCase()] ?? null },
+  });
+  const token = () => reply(200, { access_token: 'tok', token_type: 'Bearer', expires_in: 3600, scope: 'taxpayers.read' });
+  const page = (ids: string[], hasMore: boolean, nextCursor: string | null = null) => reply(200, {
+    data: ids.map((id) => ({ id, tin: `T${id}`, deleted: false, updatedAt: '2026-01-02T03:04:05.000000Z' })),
+    meta: { count: ids.length, nextCursor, hasMore, asOf: '2026-12-02T08:49:11.032Z' },
+  });
+  const apiCalls = () => fetchMock.mock.calls.filter((c) => !String(c[0]).endsWith('/oauth/token'));
+
+  beforeEach(() => {
+    process.env.TAX_APP_BASE_URL = 'https://tax.example/api/partner/v1';
+    process.env.TAX_APP_CLIENT_ID = 'findata'; process.env.TAX_APP_CLIENT_SECRET = 's3cret';
+    client = new TaxAppClient();
+    fetchMock = jest.fn(); (global as any).fetch = fetchMock;
+  });
+  afterEach(() => {
+    TaxAppClient.specifiedEndpoints = published;
+    delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET;
+  });
+
+  it('is the only call on the published list, and needs the taxpayers.read permission', () => {
+    expect(TaxAppClient.specifiedEndpoints).toEqual([{ method: 'GET', path: '/taxpayers', scope: 'taxpayers.read' }]);
+  });
+
+  it('signs in for taxpayers.read and sends only the filters it was given', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(page(['4'], false));
+    const r = await client.listTaxpayers({ updatedSince: '2026-01-01T00:00:00Z', limit: 100, type: 'INDIVIDUAL', status: 'ACTIVE', lga: 7 });
+    expect(r.data[0].id).toBe('4');
+    expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get('scope')).toBe('taxpayers.read');
+    const [url, init] = apiCalls()[0];
+    const u = new URL(String(url));
+    expect(u.pathname).toBe('/api/partner/v1/taxpayers');
+    expect(Object.fromEntries(u.searchParams)).toEqual({ updatedSince: '2026-01-01T00:00:00Z', limit: '100', type: 'INDIVIDUAL', status: 'ACTIVE', lga: '7' });
+    expect(init.headers.Authorization).toBe('Bearer tok');
+  });
+
+  it('sends no filters at all when none are given (their default of 100 applies)', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(page(['1'], false));
+    await client.listTaxpayers();
+    expect(String(apiCalls()[0][0])).toBe('https://tax.example/api/partner/v1/taxpayers');
+  });
+
+  it('refuses values the documentation does not list, before anything is sent', async () => {
+    await expect(client.listTaxpayers({ type: 'PARTNERSHIP' as any })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(client.listTaxpayers({ status: 'CLOSED' as any })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(client.listTaxpayers({ limit: 0 })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await expect(client.listTaxpayers({ updatedSince: 'yesterday' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps deleted records that carry only id, tin, deleted and updatedAt', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(200, {
+      data: [{ id: '9', tin: '2403100000009', deleted: true, updatedAt: '2026-12-02T08:49:11.032Z' }],
+      meta: { count: 1, nextCursor: null, hasMore: false },
+    }));
+    const r = await client.listTaxpayers();
+    expect(r.data[0]).toEqual({ id: '9', tin: '2403100000009', deleted: true, updatedAt: '2026-12-02T08:49:11.032Z' });
+  });
+
+  it('follows the cursor exactly as given until hasMore is false', async () => {
+    fetchMock.mockResolvedValueOnce(token())
+      .mockResolvedValueOnce(page(['1', '2'], true, 'cur/1+=='))
+      .mockResolvedValueOnce(page(['3'], false, null));
+    const seen: string[] = [];
+    for await (const p of client.eachTaxpayerPage({ updatedSince: '2026-01-01T00:00:00Z' })) seen.push(...p.data.map((d) => d.id));
+    expect(seen).toEqual(['1', '2', '3']);
+    expect(new URL(String(apiCalls()[1][0])).searchParams.get('cursor')).toBe('cur/1+==');
+    expect(new URL(String(apiCalls()[1][0])).searchParams.get('updatedSince')).toBe('2026-01-01T00:00:00Z');
+  });
+
+  it('stops, rather than loops, when the cursor does not move', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValue(page(['1'], true, 'same'));
+    await expect((async () => { for await (const _ of client.eachTaxpayerPage()) { /* drain */ } })())
+      .rejects.toThrow(/no new cursor/);
+    expect(apiCalls().length).toBeLessThanOrEqual(3);
+  });
+
+  it('reports the tax system\'s own reasons for a 403', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(403, { error: { code: 'IP_NOT_ALLOWED', message: 'x', requestId: 'r-1' } }));
+    await expect(client.listTaxpayers()).rejects.toThrow(/IP address is not on the State Tax System's allow-list.*r-1/);
+    fetchMock.mockReset().mockResolvedValueOnce(reply(403, { error: { code: 'INSUFFICIENT_SCOPE', message: 'x' } }));
+    client = new TaxAppClient();
+    fetchMock.mockResolvedValueOnce(reply(403, { error: { code: 'INSUFFICIENT_SCOPE', message: 'x' } }));
+    await expect(client.listTaxpayers()).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('says to wait on a 429, using Retry-After', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(429, { error: { code: 'RATE_LIMITED', message: 'slow' } }, { 'retry-after': '30' }));
+    await expect(client.listTaxpayers()).rejects.toThrow(/try again in 30 seconds/);
+  });
+
+  it('passes on a 400 with the tax system\'s message', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(400, { error: { code: 'VALIDATION_FAILED', message: 'bad cursor', requestId: 'r-2' } }));
+    await expect(client.listTaxpayers()).rejects.toThrow(/bad cursor.*r-2/);
+  });
+
+  it('refuses an answer that is not a page', async () => {
+    fetchMock.mockResolvedValueOnce(token()).mockResolvedValueOnce(reply(200, { hello: 'world' }));
+    await expect(client.listTaxpayers()).rejects.toThrow(/unreadable taxpayer page/);
+  });
+});

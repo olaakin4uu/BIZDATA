@@ -119,7 +119,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
   });
 
   it('calls only what the tax system has published: an unlisted path is refused before anything is sent', async () => {
-    TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/identity/resolve' }];
+    TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/identity/resolve', scope: 'taxpayers.read' }];
     await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
       .rejects.toThrow(/not in the State Tax System's published specification/);
     expect(fetchMock).not.toHaveBeenCalled();           // no sign-in either: nothing leaves FINDATA
