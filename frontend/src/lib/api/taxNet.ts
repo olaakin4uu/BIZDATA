@@ -68,6 +68,16 @@ export const taxNetApi = {
       body: opts,
     }),
 
+  // ── The link to the State Tax System: a read-only check ──
+  taxSystemStatus: () => apiFetch<{
+    configured: boolean; address: string; checkedAt: string;
+    health: { ok: boolean; status?: string; environment?: string; version?: string; time?: string; message?: string } | null;
+    manifest: { ok: boolean; asOf?: string; message?: string;
+      taxpayers?: { records: number; deleted: number; active: number } | null;
+      returns?: { records: number; deleted: number; active: number } | null;
+      payments?: { records: number; deleted: number; active: number } | null } | null;
+  }>('/tax-net/tax-system/status'),
+
   // ── Hand-over of the unregistered list to the State Tax System ──
   handoverSummary: () => apiFetch<{ pit: number; paye: number; configured: boolean }>('/tax-net/handover/summary'),
 

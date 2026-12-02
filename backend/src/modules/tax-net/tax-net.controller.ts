@@ -29,6 +29,13 @@ export class TaxNetController {
     });
   }
 
+  @Get('tax-system/status')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR')
+  @ApiOperation({ summary: 'Check the link to the State Tax System (read-only: health and record counts)' })
+  taxSystemStatus(@CurrentStaff() u: any) {
+    return this.service.taxSystemStatus(u.id);
+  }
+
   @Post('register/:id')
   @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
   @ApiOperation({ summary: 'Manually register one taxpayer into the net (assign/confirm a TIN)' })

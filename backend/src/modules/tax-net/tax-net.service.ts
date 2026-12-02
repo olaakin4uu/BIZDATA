@@ -190,6 +190,40 @@ export class TaxNetService {
    *        lookup/registration fails or the link is not set up → error, nothing
    *        is written (a failed lookup is never treated as "not registered").
    */
+  /**
+   * A read-only check of the link to the State Tax System: /health (needs no sign-in), then /sync/manifest (signs in and
+   * reads the record counts). It registers nothing and links nothing, and each step reports in plain words what went
+   * wrong (credentials refused, this server's IP not on their allow-list, a permission not given, ...).
+   */
+  async taxSystemStatus(staffId?: string) {
+    const configured = this.taxApp.isConfigured();
+    const out: {
+      configured: boolean; address: string; checkedAt: string;
+      health: { ok: boolean; status?: string; environment?: string; version?: string; time?: string; message?: string } | null;
+      manifest: { ok: boolean; asOf?: string; taxpayers?: unknown; returns?: unknown; payments?: unknown; message?: string } | null;
+    } = { configured, address: process.env.TAX_APP_BASE_URL || '', checkedAt: new Date().toISOString(), health: null, manifest: null };
+    try {
+      const h = await this.taxApp.health();
+      out.health = { ok: true, status: h.status, environment: h.environment, version: h.version, time: h.time };
+    } catch (e: any) {
+      out.health = { ok: false, message: e?.message ?? 'The health check failed.' };
+    }
+    if (configured) {
+      try {
+        const m = await this.taxApp.getSyncManifest();
+        out.manifest = { ok: true, asOf: m.asOf, taxpayers: m.taxpayers ?? null, returns: m.returns ?? null, payments: m.payments ?? null };
+      } catch (e: any) {
+        out.manifest = { ok: false, message: e?.message ?? 'The record count request failed.' };
+      }
+    }
+    await this.audit.log({
+      actorType: 'STAFF', actorId: staffId, staffId,
+      action: 'CHECK_TAX_SYSTEM', entity: 'TaxSystem', entityId: 'STATUS',
+      afterJson: { configured, healthOk: out.health?.ok ?? false, manifestOk: out.manifest?.ok ?? null, environment: out.health?.environment ?? null },
+    });
+    return out;
+  }
+
   async register(taxpayerId: string, staffId: string, opts: { tin?: string } = {}) {
     const tp = await this.prisma.taxpayer.findUnique({ where: { id: taxpayerId } });
     if (!tp) throw new NotFoundException('Taxpayer not found');

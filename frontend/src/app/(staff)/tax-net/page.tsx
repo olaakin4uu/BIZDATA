@@ -9,6 +9,7 @@ import { Button } from '@/components/Button';
 import { Input } from '@/components/Field';
 import PageContainer from '@/components/PageContainer';
 import HandoverPanel from './HandoverPanel';
+import TaxSystemStatus from './TaxSystemStatus';
 
 const NET_META: Record<NetStatus, { label: string; chip: string; dot: string; desc: string }> = {
   CAPTURED:   { label: 'Captured',   chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500', desc: 'Has the truth-of-record ID (RC / TIN)' },
@@ -113,6 +114,9 @@ export default function TaxNetPage() {
           </button>
         </div>
       )}
+
+      {/* Is the State Tax System connected? A read-only check */}
+      <TaxSystemStatus />
 
       {/* Hand the not-yet-registered list to the State Tax System */}
       <HandoverPanel onChanged={load} />
