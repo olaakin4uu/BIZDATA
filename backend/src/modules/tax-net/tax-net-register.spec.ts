@@ -1,6 +1,7 @@
 import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import { TaxNetService } from './tax-net.service';
 import { TaxAppClient } from '../tax-app/tax-app.client';
+import { allowEveryKnownEndpoint, forgetSpecifiedEndpoints } from '../tax-app/tax-app.test-helper';
 
 /**
  * FINDATA must never invent a TIN. Registration goes through the State Tax
@@ -17,7 +18,9 @@ describe('TaxNetService.register — relies on the State Tax System', () => {
   let update: jest.Mock; let audit: { log: jest.Mock }; let taxp: any; let svc: TaxNetService; let client: TaxAppClient;
   let findFirst: jest.Mock; let fetchMock: jest.Mock;
 
+  afterAll(() => forgetSpecifiedEndpoints());
   beforeEach(() => {
+    allowEveryKnownEndpoint();
     process.env.TAX_APP_BASE_URL = 'https://tax.example/api/partner/v1';
     process.env.TAX_APP_API_KEY = 'k';
     taxp = { ...baseTp };

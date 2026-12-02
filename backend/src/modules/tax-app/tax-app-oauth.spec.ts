@@ -1,5 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { TaxAppClient } from './tax-app.client';
+import { allowEveryKnownEndpoint, forgetSpecifiedEndpoints } from './tax-app.test-helper';
 
 /**
  * The eeziTax partner API signs clients in with OAuth 2.0 client credentials. A failed sign-in must never be read as
@@ -13,6 +14,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
   const callsTo = (suffix: string) => fetchMock.mock.calls.filter((c) => String(c[0]).endsWith(suffix));
 
   beforeEach(() => {
+    allowEveryKnownEndpoint();
     process.env.TAX_APP_BASE_URL = 'https://tax.example/api/partner/v1';
     process.env.TAX_APP_CLIENT_ID = 'findata';
     process.env.TAX_APP_CLIENT_SECRET = 's3cret';
@@ -21,6 +23,7 @@ describe('TaxAppClient — OAuth client credentials', () => {
     fetchMock = jest.fn(); (global as any).fetch = fetchMock;
   });
   afterEach(() => {
+    forgetSpecifiedEndpoints();
     delete process.env.TAX_APP_BASE_URL; delete process.env.TAX_APP_CLIENT_ID; delete process.env.TAX_APP_CLIENT_SECRET; delete process.env.TAX_APP_API_KEY;
   });
 
@@ -113,6 +116,16 @@ describe('TaxAppClient — OAuth client credentials', () => {
   it('an unreachable sign-in endpoint also stops everything', async () => {
     fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
     await expect(client.lookup({ nin: '12345678901' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('calls only what the tax system has published: an unlisted path is refused before anything is sent', async () => {
+    TaxAppClient.specifiedEndpoints = [{ method: 'GET', path: '/identity/resolve' }];
+    await expect(client.registerTaxpayer({ registrationType: 'INDIVIDUAL', nin: '12345678901', sourceCaseId: 'c1' }))
+      .rejects.toThrow(/not in the State Tax System's published specification/);
+    expect(fetchMock).not.toHaveBeenCalled();           // no sign-in either: nothing leaves FINDATA
+    forgetSpecifiedEndpoints();
+    await expect(client.lookup({ nin: '12345678901' })).rejects.toThrow(/published specification/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('keeps working with a static API key when no client id is set', async () => {

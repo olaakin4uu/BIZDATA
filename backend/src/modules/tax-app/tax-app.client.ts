@@ -98,6 +98,19 @@ export class TaxAppClient {
   private readonly logger = new Logger(TaxAppClient.name);
   private static readonly TIMEOUT_MS = 20_000;
 
+  /**
+   * The calls the State Tax System has PUBLISHED, and the only ones FINDATA makes. An endpoint is added here when it
+   * appears in their documentation (https://etax.kirs.gov.ng/api/partner/v1/docs), with its exact path; until then a
+   * call to it is refused here and never leaves FINDATA. The sign-in (/oauth/token) is published and is not listed.
+   * Paths are the part after TAX_APP_BASE_URL, without the query string.
+   */
+  static specifiedEndpoints: ReadonlyArray<{ method: 'GET' | 'POST'; path: string }> = [];
+
+  private isSpecified(method: string, path: string): boolean {
+    const bare = path.split('?')[0];
+    return TaxAppClient.specifiedEndpoints.some((e) => e.method === method && e.path === bare);
+  }
+
   private get baseUrl() { return (process.env.TAX_APP_BASE_URL || '').replace(/\/$/, ''); }
   private get apiKey() { return process.env.TAX_APP_API_KEY || ''; }
   private get clientId() { return process.env.TAX_APP_CLIENT_ID || ''; }
@@ -178,6 +191,11 @@ export class TaxAppClient {
 
   private async call(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data: any }> {
     this.assertConfigured();
+    if (!this.isSpecified(method, path)) {
+      throw new ServiceUnavailableException(
+        `${method} ${path.split('?')[0]} is not in the State Tax System's published specification yet, so FINDATA does not call it. Nothing was registered.`,
+      );
+    }
     const scope = TaxAppClient.scopeFor(path);
     // one retry, only if a token that looked valid is turned down (it may have been revoked or rotated)
     for (let attempt = 0; attempt < 2; attempt++) {

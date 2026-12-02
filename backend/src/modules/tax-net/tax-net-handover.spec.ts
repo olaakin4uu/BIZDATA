@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, ServiceUnavailableException } 
 import { Workbook } from 'exceljs';
 import { TaxNetHandoverService } from './tax-net-handover.service';
 import { TaxAppClient } from '../tax-app/tax-app.client';
+import { allowEveryKnownEndpoint, forgetSpecifiedEndpoints } from '../tax-app/tax-app.test-helper';
 
 /** Hand-over of the unregistered list: export gate, returned-number import, and the push to the tax system. */
 describe('TaxNetHandoverService', () => {
@@ -16,7 +17,9 @@ describe('TaxNetHandoverService', () => {
     isLimitedLiability: false, payeStatus: 'UNKNOWN', ...extra,
   });
 
+  afterAll(() => forgetSpecifiedEndpoints());
   beforeEach(() => {
+    allowEveryKnownEndpoint();
     process.env.TAX_APP_BASE_URL = 'https://tax.example/api/partner/v1'; process.env.TAX_APP_API_KEY = 'k';
     store = new Map([['p1', tp('p1')], ['p2', tp('p2')], ['c1', tp('c1', { type: 'CORPORATE', cacRcNumber: 'RC1', isLimitedLiability: true, businessName: 'Acme Ltd', ninEnc: null })]]);
     update = jest.fn(async ({ where, data }: any) => ({ ...store.get(where.id), ...data }));
