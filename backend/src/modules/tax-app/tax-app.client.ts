@@ -429,7 +429,7 @@ export class TaxAppClient {
     }
     const data: any = await res.json().catch(() => ({}));
     const reason = data?.error_description ? ` (${data.error_description})` : '';
-    this.logger.warn(res.status >= 300 ? `Tax system refused the sign-in: HTTP ${res.status} ${data?.error ?? ''}, scope ${scope}` : '');
+    if (res.status >= 300) this.logger.warn(`Tax system refused the sign-in: HTTP ${res.status} ${data?.error ?? ''}, scope ${scope}`);
 
     if (res.status === 403) {
       throw new ServiceUnavailableException(`The State Tax System refused the sign-in: this server's IP address is not on its allow-list${reason}. Nothing was registered.`);
