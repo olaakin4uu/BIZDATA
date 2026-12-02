@@ -3,7 +3,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/services/audit.service';
 import { CryptoService } from '../../common/services/crypto.service';
 import { ReportableService } from '../../common/services/reportable.service';
-import { TaxAppClient, toRegistrationInput } from '../tax-app/tax-app.client';
+import { TaxAppClient, toRegistrationInput, missingPayeFields, missingTaxpayerFields } from '../tax-app/tax-app.client';
+import { cleanExtra, withExtra } from './register-extra';
 
 /**
  * Tax-net comparative & registration.
@@ -241,7 +242,33 @@ export class TaxNetService {
     return out;
   }
 
-  async register(taxpayerId: string, staffId: string, opts: { tin?: string } = {}) {
+  /**
+   * What the Register form needs to know: what kind of request this would be, what FINDATA already holds, and which of the
+   * details the State Tax System REQUIRES are still missing. Reads only; nothing is sent.
+   */
+  async registerPreview(taxpayerId: string) {
+    const tp = await this.prisma.taxpayer.findUnique({ where: { id: taxpayerId } });
+    if (!tp) throw new NotFoundException('Taxpayer not found');
+    const nin = tp.ninEnc ? this.crypto.decrypt(tp.ninEnc) : null;
+    const paye = tp.type === 'CORPORATE' && tp.isLimitedLiability;
+    const missing = paye
+      ? missingPayeFields({ businessName: tp.businessName, rcNumber: tp.cacRcNumber, tin: null, address: tp.address, sourceCaseId: tp.id })
+      : missingTaxpayerFields(toRegistrationInput(tp, nin));
+    return {
+      id: tp.id,
+      name: tp.type === 'CORPORATE' ? (tp.businessName ?? '—') : [tp.firstName, tp.lastName].filter(Boolean).join(' ') || '—',
+      kind: (paye ? 'PAYE' : tp.type === 'CORPORATE' ? 'PIT_BUSINESS_NAME' : 'PIT_INDIVIDUAL') as 'PAYE' | 'PIT_BUSINESS_NAME' | 'PIT_INDIVIDUAL',
+      alreadyHasTin: !!tp.tinIndex, hasNin: !!nin, hasRc: !!tp.cacRcNumber, configured: this.taxApp.isConfigured(),
+      known: {
+        phone: tp.phone, email: tp.email, address: tp.address, stateOfResidence: tp.stateOfResidence, businessType: tp.businessType,
+        dateOfBirth: tp.dateOfBirth ? tp.dateOfBirth.toISOString().slice(0, 10) : null,
+      },
+      missing,
+    };
+  }
+
+  async register(taxpayerId: string, staffId: string, opts: { tin?: string; extra?: unknown } = {}) {
+    const extra = cleanExtra(opts.extra);
     const tp = await this.prisma.taxpayer.findUnique({ where: { id: taxpayerId } });
     if (!tp) throw new NotFoundException('Taxpayer not found');
     if (tp.tinIndex) throw new BadRequestException('Taxpayer already has a TIN — already in the net.');
@@ -267,12 +294,12 @@ export class TaxNetService {
             'This is a limited liability company and is not in the tax system. The State does not register limited companies for income tax — use "Register PAYE" instead.',
           );
         }
-        const reg = await this.taxApp.registerTaxpayer(toRegistrationInput(tp, nin));
+        const reg = await this.taxApp.registerTaxpayer(withExtra(toRegistrationInput(tp, nin), extra));
         if (reg.status === 'PENDING_APPROVAL' || !reg.tin) {
           await this.audit.log({
             actorType: 'STAFF', actorId: staffId, staffId,
             action: 'REGISTER_TAXPAYER_TAXNET', entity: 'Taxpayer', entityId: taxpayerId,
-            afterJson: { outcome: 'PENDING_APPROVAL', taxSystemId: reg.taxpayerId ?? null },
+            afterJson: { outcome: 'PENDING_APPROVAL', taxSystemId: reg.taxpayerId ?? null, registrationId: reg.registrationId ?? null },
           });
           return { id: tp.id, tin: null as string | null, netStatus: 'UNVERIFIED' as NetStatus, outcome: 'PENDING_APPROVAL' as const };
         }

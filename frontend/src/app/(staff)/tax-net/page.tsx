@@ -11,6 +11,7 @@ import PageContainer from '@/components/PageContainer';
 import HandoverPanel from './HandoverPanel';
 import TaxSystemStatus from './TaxSystemStatus';
 import ConfirmAgainstKirs, { KirsBadge } from './ConfirmAgainstKirs';
+import RegisterModal from './RegisterModal';
 
 const NET_META: Record<NetStatus, { label: string; chip: string; dot: string; desc: string }> = {
   CAPTURED:   { label: 'Captured',   chip: 'bg-emerald-50 text-emerald-700 ring-emerald-200', dot: 'bg-emerald-500', desc: 'Has the truth-of-record ID (RC / TIN)' },
@@ -40,31 +41,10 @@ export default function TaxNetPage() {
 
   const s = report?.summary;
 
-  const registerOne = async (row: TaxNetRow) => {
-    setBusyId(row.id); setMsg(null);
-    try {
-      const r = await taxNetApi.register(row.id);
-      setMsg(
-        r.outcome === 'PENDING_APPROVAL'
-          ? `${row.name} was sent to the State Tax System; it is waiting for an officer there to approve. No TIN yet.`
-          : r.outcome === 'LINKED'
-            ? `${row.name} is already in the State Tax System — linked to TIN ${r.tin}`
-            : `${row.name} registered with the State Tax System — TIN ${r.tin}`,
-      );
-      load();
-    } catch (e) { setMsg(extractErrorMessage(e)); }
-    finally { setBusyId(null); }
-  };
-
-  const registerPayeOne = async (row: TaxNetRow) => {
-    setBusyId(row.id); setMsg(null);
-    try {
-      const r = await taxNetApi.registerPaye(row.id);
-      setMsg(`${row.name} registered for PAYE with the State Tax System — ${r.payeRegNumber}`);
-      load();
-    } catch (e) { setMsg(extractErrorMessage(e)); }
-    finally { setBusyId(null); }
-  };
+  // Register opens a form that asks for what the State Tax System requires, and shows what will be sent before anything is.
+  const [modalRow, setModalRow] = useState<TaxNetRow | null>(null);
+  const registerOne = (row: TaxNetRow) => setModalRow(row);
+  const registerPayeOne = (row: TaxNetRow) => setModalRow(row);
 
   const [payeBusy, setPayeBusy] = useState(false);
   const autoRegisterPaye = async () => {
@@ -114,6 +94,10 @@ export default function TaxNetPage() {
             🪪 Resolve identities…
           </button>
         </div>
+      )}
+
+      {modalRow && (
+        <RegisterModal row={modalRow} onClose={() => setModalRow(null)} onDone={(m) => { setMsg(m); setModalRow(null); load(); }} />
       )}
 
       {/* Is the State Tax System connected? A read-only check */}

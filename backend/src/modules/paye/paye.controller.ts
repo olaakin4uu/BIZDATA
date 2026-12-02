@@ -26,8 +26,8 @@ export class PayeController {
   @Post('register/:id')
   @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
   @ApiOperation({ summary: 'Register ONE corporate employer for PAYE (real Tax-app reg when configured, else provisional)' })
-  register(@Param('id') id: string, @CurrentStaff() u: any) {
-    return this.paye.registerForPaye(id, u.id);
+  register(@Param('id') id: string, @Body() body: { extra?: unknown }, @CurrentStaff() u: any) {
+    return this.paye.registerForPaye(id, u.id, body?.extra);
   }
 
   @Post('auto-register')

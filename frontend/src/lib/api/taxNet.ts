@@ -52,17 +52,27 @@ export const taxNetApi = {
   setPaye: (taxpayerId: string, status: 'REGISTERED' | 'NOT_REGISTERED' | 'UNKNOWN', payeRegNumber?: string) =>
     apiFetch(`/paye/taxpayer/${taxpayerId}`, { method: 'POST', body: { status, payeRegNumber } }),
 
-  registerPaye: (taxpayerId: string) =>
-    apiFetch<{ id: string; payeRegNumber: string; official: boolean; provider: string }>(`/paye/register/${taxpayerId}`, { method: 'POST', body: {} }),
+  registerPaye: (taxpayerId: string, extra?: Record<string, unknown>) =>
+    apiFetch<{ id: string; payeRegNumber: string | null; pending?: boolean; official: boolean; provider: string }>(`/paye/register/${taxpayerId}`, { method: 'POST', body: extra ? { extra } : {} }),
 
   autoRegisterPaye: (opts: { ids?: string[]; minInflow?: number; limit?: number } = {}) =>
     apiFetch<{ registered: number; failed: number; firstError: string | null; candidates: number; provider: string }>(`/paye/auto-register`, { method: 'POST', body: opts }),
 
-  register: (id: string, tin?: string) =>
+  register: (id: string, tin?: string, extra?: Record<string, unknown>) =>
     apiFetch<{ id: string; tin: string | null; netStatus: NetStatus; outcome: 'LINKED' | 'REGISTERED' | 'PENDING_APPROVAL' | 'MANUAL_LINK' }>(`/tax-net/register/${id}`, {
       method: 'POST',
-      body: tin ? { tin } : {},
+      body: { ...(tin ? { tin } : {}), ...(extra ? { extra } : {}) },
     }),
+
+  /** What the Register form needs: the kind of request, what FINDATA holds, and what the tax system still requires. */
+  registerPreview: (id: string) => apiFetch<{
+    id: string; name: string; kind: 'PAYE' | 'PIT_BUSINESS_NAME' | 'PIT_INDIVIDUAL'; alreadyHasTin: boolean; hasNin: boolean; hasRc: boolean; configured: boolean;
+    known: { phone: string | null; email: string | null; address: string | null; stateOfResidence: string | null; businessType: string | null; dateOfBirth: string | null };
+    missing: string[];
+  }>(`/tax-net/register-preview/${id}`),
+
+  /** The Kano LGAs as the State Tax System numbers them (learned from its registry by 'Confirm all'). */
+  kirsLgas: () => apiFetch<{ code: string; name: string }[]>('/tax-net/kirs-lgas'),
 
   autoRegister: (opts: { ids?: string[]; minInflow?: number; limit?: number } = {}) =>
     apiFetch<{ registered: number; linked: number; pending: number; failed: number; firstError: string | null; candidates: number; assigned: { id: string; tin: string }[] }>('/tax-net/auto-register', {

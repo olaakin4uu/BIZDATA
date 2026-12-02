@@ -123,4 +123,39 @@ describe('TaxNetService.register — relies on the State Tax System', () => {
     const r = await svc.register('tp1', 's1', { tin: '01234567-0009' });
     expect(r.outcome).toBe('MANUAL_LINK'); expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  describe('the Register form', () => {
+    it('previews what is missing: without an LGA code the tax system will not take the request', async () => {
+      taxp = { ...baseTp, lgaCode: undefined, phone: null, address: null, dateOfBirth: null };
+      const p = await svc.registerPreview('tp1');
+      expect(p).toMatchObject({ kind: 'PIT_INDIVIDUAL', alreadyHasTin: false, hasNin: true, configured: true });
+      expect(p.missing).toEqual(expect.arrayContaining(['dateOfBirth', 'phone', 'address', 'lgaCode']));
+      expect(p.missing).not.toContain('nin');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('a limited company previews as a PAYE request, and needs its LGA and employee count', async () => {
+      taxp = { ...baseTp, type: 'CORPORATE', ninEnc: null, cacRcNumber: 'RC1', businessName: 'X Ltd', isLimitedLiability: true, address: '4 Way' };
+      const p = await svc.registerPreview('tp1');
+      expect(p.kind).toBe('PAYE');
+      expect(p.missing).toEqual(['lgaCode', 'estimatedEmployees']);
+    });
+
+    it('registering with the details staff typed sends them, and still waits for the officer', async () => {
+      taxp = { ...baseTp, lgaCode: undefined, phone: null };
+      fetchMock
+        .mockResolvedValueOnce(reply(200, { matched: false }))
+        .mockResolvedValueOnce(reply(202, { result: 'PENDING_APPROVAL', registration: { registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6', status: 'PENDING_APPROVAL' } }));
+      const r = await svc.register('tp1', 's1', { extra: { lgaCode: '21', phone: '08031234567', gender: 'f' } });
+      expect(r.outcome).toBe('PENDING_APPROVAL');
+      const sent = JSON.parse(fetchMock.mock.calls[1][1].body);
+      expect(sent).toMatchObject({ lgaCode: 21, phone: '08031234567', gender: 'F', nin: '12345678901' });
+      expect(audit.log).toHaveBeenCalledWith(expect.objectContaining({ afterJson: expect.objectContaining({ registrationId: '3fa85f64-5717-4562-b3fc-2c963f66afa6' }) }));
+    });
+
+    it('bad details are refused before the tax system is asked anything', async () => {
+      await expect(svc.register('tp1', 's1', { extra: { lgaCode: 'abc' } })).rejects.toBeInstanceOf(BadRequestException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
 });

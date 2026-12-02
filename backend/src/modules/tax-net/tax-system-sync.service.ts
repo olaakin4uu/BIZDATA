@@ -40,6 +40,7 @@ const ENSURE_SQL = [
      "runId" TEXT NOT NULL, "checkedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
      CONSTRAINT "taxpayer_kirs_checks_pkey" PRIMARY KEY ("taxpayerId"))`,
   `CREATE INDEX IF NOT EXISTS "taxpayer_kirs_checks_result_idx" ON "taxpayer_kirs_checks"("result")`,
+  `CREATE TABLE IF NOT EXISTS "kirs_lgas" ("code" TEXT NOT NULL, "name" TEXT NOT NULL, "seenAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "kirs_lgas_pkey" PRIMARY KEY ("code"))`,
   `CREATE TABLE IF NOT EXISTS "tax_system_sync_runs" (
      "id" TEXT NOT NULL, "startedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "finishedAt" TIMESTAMP(3),
      "heartbeatAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "status" TEXT NOT NULL, "startedBy" TEXT, "asOf" TEXT,
@@ -83,6 +84,28 @@ export class TaxSystemSyncService {
     this.running = true;
     void this.run(runId, staffId).finally(() => { this.running = false; });
     return { runId };
+  }
+
+  /** The Kano LGAs as the tax system numbers them, learned from its own registry (every record carries lgaCode and lgaName). */
+  async listLgas(): Promise<{ code: string; name: string }[]> {
+    try {
+      await this.ensureTables();
+      return await this.prisma.$queryRawUnsafe<{ code: string; name: string }[]>(
+        `SELECT "code", "name" FROM "kirs_lgas" ORDER BY lower("name"), "code"`,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async saveLgas(lgas: Map<string, string>): Promise<void> {
+    if (!lgas.size) return;
+    const codes = [...lgas.keys()];
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO "kirs_lgas" ("code", "name", "seenAt") SELECT a, b, now() FROM unnest($1::text[], $2::text[]) AS t(a, b)
+       ON CONFLICT ("code") DO UPDATE SET "name" = EXCLUDED."name", "seenAt" = now()`,
+      codes, codes.map((c) => lgas.get(c)!),
+    );
   }
 
   /** The latest run and what the findings add up to. */
@@ -144,11 +167,17 @@ export class TaxSystemSyncService {
       await this.setRun(runId, { asOf: manifest.asOf, expectedRecords: expected });
 
       const findings = new Map<string, Finding>();
+      const lgas = new Map<string, string>();
       const byRc = await this.loadRcMap();
       let cursor: string | undefined; let read = 0; let pages = 0;
       for (;;) {
         const page = await this.fetchPage(manifest.asOf, cursor);
         pages += 1; read += page.data.length;
+        for (const r of page.data) {
+          if (r.lgaCode !== undefined && r.lgaCode !== null && String(r.lgaCode).trim() !== '' && r.lgaName && (!lgas.has(String(r.lgaCode)) || !lgas.get(String(r.lgaCode)))) {
+            lgas.set(String(r.lgaCode).trim(), String(r.lgaName).trim());
+          }
+        }
         await this.matchPage(page.data, findings, byRc);
         await this.setRun(runId, { recordsRead: read, pagesRead: pages });
         if (!page.meta.hasMore) break;
@@ -161,6 +190,7 @@ export class TaxSystemSyncService {
         return;
       }
       const summary = await this.record(runId, findings);
+      await this.saveLgas(lgas);
       await this.setRun(runId, { status: 'COMPLETE', finishedAt: new Date(), summary });
       await this.audit.log({
         actorType: 'STAFF', actorId: staffId, staffId, action: 'CONFIRM_AGAINST_TAX_SYSTEM', entity: 'TaxSystem', entityId: runId,

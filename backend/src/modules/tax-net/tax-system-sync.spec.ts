@@ -7,7 +7,7 @@ import { TaxSystemSyncService, normaliseRc } from './tax-system-sync.service';
  */
 describe('TaxSystemSyncService', () => {
   type Row = { id: string; tinIndex: string | null; ninIndex: string | null; cacRcNumber: string | null };
-  let rows: Row[]; let written: Record<string, { result: string; status: string | null; tin: string | null }>; let runs: any[]; let deletes: number;
+  let lgas: Record<string, string>; let rows: Row[]; let written: Record<string, { result: string; status: string | null; tin: string | null }>; let runs: any[]; let deletes: number;
   let svc: TaxSystemSyncService; let client: any; let audit: { log: jest.Mock };
   let existingRunning: boolean;
 
@@ -21,6 +21,9 @@ describe('TaxSystemSyncService', () => {
       if (/INSERT INTO "taxpayer_kirs_checks"/.test(sql)) {
         const [ids, results, sts, , tins] = p;
         ids.forEach((id: string, i: number) => { written[id] = { result: results[i], status: sts[i], tin: tins[i] }; });
+      } else if (/INSERT INTO "kirs_lgas"/.test(sql)) {
+        const [codes, names] = p;
+        codes.forEach((c: string, i: number) => { lgas[c] = names[i]; });
       } else if (/DELETE FROM "taxpayer_kirs_checks"/.test(sql)) deletes += 1;
       else if (/UPDATE "tax_system_sync_runs" SET "status" = 'INTERRUPTED'/.test(sql)) return 0;
       else if (/UPDATE "tax_system_sync_runs" SET/.test(sql)) {
@@ -37,6 +40,7 @@ describe('TaxSystemSyncService', () => {
         return rows.filter((x) => (x.tinIndex && t.includes(x.tinIndex)) || (x.ninIndex && n.includes(x.ninIndex)));
       }
       if (/FROM taxpayers WHERE "cacRcNumber" IS NOT NULL/.test(sql)) return rows.filter((x) => x.cacRcNumber);
+      if (/FROM "kirs_lgas"/.test(sql)) return [{ code: '21', name: 'Fagge' }];
       if (/FROM taxpayers\s+WHERE id > \$1/.test(sql)) return rows.filter((x) => x.id > p[0] && (x.tinIndex || x.ninIndex || x.cacRcNumber)).sort((a, b) => (a.id < b.id ? -1 : 1));
       if (/FROM "tax_system_sync_runs" WHERE "status" = 'RUNNING'/.test(sql)) return existingRunning ? [{ id: 'old' }] : [];
       if (/INSERT INTO "tax_system_sync_runs"/.test(sql)) return [{ id: 'run-1' }];
@@ -58,7 +62,7 @@ describe('TaxSystemSyncService', () => {
       { id: 't8', tinIndex: idx('T-8'), ninIndex: null, cacRcNumber: null },              // KIRS marks it deleted
       { id: 't9', tinIndex: null, ninIndex: null, cacRcNumber: null },                    // no identifiers at all
     ];
-    written = {}; runs = []; deletes = 0; existingRunning = false;
+    written = {}; runs = []; deletes = 0; existingRunning = false; lgas = {};
     audit = { log: jest.fn() };
     client = {
       isConfigured: jest.fn(() => true), assertConfigured: jest.fn(),
@@ -169,5 +173,20 @@ describe('TaxSystemSyncService', () => {
     await expect(svc.start('s1')).rejects.toBeInstanceOf(ServiceUnavailableException);
     existingRunning = true;
     await expect(svc.start('s1')).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('learns the LGA codes and names from the registry, and keeps them only after a full read', async () => {
+    const withLga = registry.map((r, i) => ({ ...r, lgaCode: i % 2 ? '44' : '21', lgaName: i % 2 ? 'Nasarawa' : 'Fagge' }));
+    client.listTaxpayers.mockResolvedValueOnce(page(withLga, false));
+    await svc.run('run-1');
+    expect(lgas).toEqual({ '21': 'Fagge', '44': 'Nasarawa' });
+    lgas = {};
+    client.listTaxpayers.mockResolvedValueOnce(page(withLga.slice(0, 3), false));         // a short read
+    await svc.run('run-2');
+    expect(lgas).toEqual({});
+  });
+
+  it('lists the LGAs it has learned', async () => {
+    expect(await svc.listLgas()).toEqual([{ code: '21', name: 'Fagge' }]);
   });
 });

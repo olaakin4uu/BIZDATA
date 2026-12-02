@@ -1205,6 +1205,14 @@ model TaxpayerKirsCheck {
   @@map("taxpayer_kirs_checks")
 }
 
+model KirsLga {
+  code   String   @id
+  name   String
+  seenAt DateTime @default(now())
+
+  @@map("kirs_lgas")
+}
+
 model TaxSystemSyncRun {
   id              String    @id @default(uuid())
   startedAt       DateTime  @default(now())

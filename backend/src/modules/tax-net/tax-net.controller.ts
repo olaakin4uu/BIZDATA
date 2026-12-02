@@ -51,11 +51,25 @@ export class TaxNetController {
     return this.service.taxSystemStatus(u.id);
   }
 
+  @Get('kirs-lgas')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
+  @ApiOperation({ summary: 'The Kano LGAs as the State Tax System numbers them (learned from its registry)' })
+  kirsLgas() {
+    return this.sync.listLgas();
+  }
+
+  @Get('register-preview/:id')
+  @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
+  @ApiOperation({ summary: 'What the Register form needs: the kind of request, what is known, and what the tax system still requires' })
+  registerPreview(@Param('id') id: string) {
+    return this.service.registerPreview(id);
+  }
+
   @Post('register/:id')
   @Roles('SUPER_ADMIN', 'ADMIN', 'SUPERVISOR', 'ANALYST')
-  @ApiOperation({ summary: 'Manually register one taxpayer into the net (assign/confirm a TIN)' })
-  register(@Param('id') id: string, @Body() body: { tin?: string }, @CurrentStaff() u: any) {
-    return this.service.register(id, u.id, { tin: body?.tin });
+  @ApiOperation({ summary: 'Manually register one taxpayer into the net (assign/confirm a TIN), or ask the tax system to register them' })
+  register(@Param('id') id: string, @Body() body: { tin?: string; extra?: unknown }, @CurrentStaff() u: any) {
+    return this.service.register(id, u.id, { tin: body?.tin, extra: body?.extra });
   }
 
   @Post('auto-register')

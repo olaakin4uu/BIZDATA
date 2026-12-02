@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/services/audit.service';
 import { CryptoService } from '../../common/services/crypto.service';
 import { TaxAppClient } from '../tax-app/tax-app.client';
+import { cleanExtra, withPayeExtra } from '../tax-net/register-extra';
 
 /**
  * PAYE / employer-registration tracking.
@@ -131,7 +132,8 @@ export class PayeService {
   // Registers through the State Tax System's own PAYE registration. FINDATA never
   // issues a PAYE number itself: if the tax system is not connected or refuses,
   // this fails and nothing changes. Only meaningful for corporates.
-  async registerForPaye(taxpayerId: string, staffId?: string) {
+  async registerForPaye(taxpayerId: string, staffId?: string, extraRaw?: unknown) {
+    const extra = cleanExtra(extraRaw);
     const tp = await this.prisma.taxpayer.findUnique({
       where: { id: taxpayerId },
       select: { id: true, type: true, businessName: true, cacRcNumber: true, tinEnc: true, payeStatus: true, address: true, phone: true, email: true, stateOfResidence: true, sector: true, businessType: true },
@@ -141,10 +143,10 @@ export class PayeService {
     if (tp.payeStatus === 'REGISTERED') throw new BadRequestException('Already PAYE-registered.');
 
     const tin = tp.tinEnc ? this.crypto.decrypt(tp.tinEnc) : null;
-    const result = await this.taxApp.registerPaye({
+    const result = await this.taxApp.registerPaye(withPayeExtra({
       businessName: tp.businessName, rcNumber: tp.cacRcNumber, tin, sourceCaseId: tp.id,
       address: tp.address, phone: tp.phone, email: tp.email, state: tp.stateOfResidence, sector: tp.sector, natureOfBusiness: tp.businessType,
-    });
+    }, extra));
 
     // A new request waits for a KIRS officer's approval: there is no number yet, so nothing is recorded as registered.
     if (result.status === 'PENDING_APPROVAL' || !result.payeRegNumber) {
